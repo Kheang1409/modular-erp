@@ -1,1 +1,14 @@
-<Project Sdk="Microsoft.NET.Sdk.Razor"><ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App"/><ProjectReference Include="..\..\Platform\Erp.Abstractions\Erp.Abstractions.csproj"/><ProjectReference Include="..\Accounting.Contracts\Erp.Modules.Accounting.Contracts.csproj"/><ProjectReference Include="..\Sales.Contracts\Erp.Modules.Sales.Contracts.csproj"/><ProjectReference Include="..\Purchasing.Contracts\Erp.Modules.Purchasing.Contracts.csproj"/><ProjectReference Include="..\Inventory.Contracts\Erp.Modules.Inventory.Contracts.csproj"/></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk.Razor">
+  <PropertyGroup>
+    <NoWarn>NU1603;NU1902</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="OpenTelemetry" Version="1.12.0" />
+    <ProjectReference Include="..\..\Platform\Erp.Abstractions\Erp.Abstractions.csproj" />
+    <ProjectReference Include="..\Accounting.Contracts\Erp.Modules.Accounting.Contracts.csproj" />
+    <ProjectReference Include="..\Sales.Contracts\Erp.Modules.Sales.Contracts.csproj" />
+    <ProjectReference Include="..\Purchasing.Contracts\Erp.Modules.Purchasing.Contracts.csproj" />
+    <ProjectReference Include="..\Inventory.Contracts\Erp.Modules.Inventory.Contracts.csproj" />
+  </ItemGroup>
+</Project>
