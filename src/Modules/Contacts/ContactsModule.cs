@@ -21,9 +21,19 @@ public sealed class ContactsModule : IErpModule
 
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration)
     {
-        services.AddDbContext<ContactsDbContext>((provider, options) => options.UseNpgsql(
-            provider.GetRequiredService<IRelationalDatabaseSession>().Connection,
-            postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "contacts")));
+        var connectionString = configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+        services.AddDbContextPool<ContactsDbContext>((provider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "contacts"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        services.AddPooledDbContextFactory<ContactsDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "contacts"));
+            options.EnableSensitiveDataLogging(false);
+        });
         services.AddScoped<IContactService, ContactService>();
         services.AddScoped<IContactDirectory, ContactDirectory>();
         services.AddScoped<ICustomerDocumentDirectory, CustomerDocumentDirectory>();

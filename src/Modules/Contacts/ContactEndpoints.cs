@@ -19,7 +19,6 @@ internal static class ContactEndpoints
         group.MapPost("/import", Import).Accepts<IFormFile>("multipart/form-data")
             .WithName("ImportContactsCsv").RequirePermission(ContactsPermissions.Import);
         group.MapGet("/template", Template).RequirePermission(ContactsPermissions.Import);
-        group.MapGet("/template", Template).RequirePermission(ContactsPermissions.Import);
         group.MapGet("/export", Export).Produces(StatusCodes.Status200OK, contentType: "text/csv")
             .WithName("ExportContactsCsv").RequirePermission(ContactsPermissions.Export);
     }

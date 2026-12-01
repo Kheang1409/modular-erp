@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.Mail;
 using System.Text;
@@ -6,8 +7,11 @@ using System.Security.Claims;
 using Erp.Abstractions.Auditing;
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Persistence;
+using Erp.Abstractions.Observability;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using static Microsoft.EntityFrameworkCore.EF;
 
 namespace Erp.Modules.Contacts;
 
@@ -26,50 +30,113 @@ public interface IContactService
 public sealed class ContactService(
     ContactsDbContext database, ITenantContext tenantContext, ICompanyContext companyContext,
     IClock clock, IAuditLogWriter audit, IHttpContextAccessor httpContextAccessor,
-    IBusinessTransactionCoordinator transactions) : IContactService
+    IBusinessTransactionCoordinator transactions, ILogger<ContactService> logger) : IContactService
 {
     public async Task<ContactPage> SearchAsync(ContactQuery query, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Contacts.StartActivity("Contacts.Search", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "contacts");
+        activity?.SetTag("erp.operation", "search");
+        activity?.SetTag("erp.page", query.Page.ToString(CultureInfo.InvariantCulture));
+        activity?.SetTag("erp.page_size", query.PageSize.ToString(CultureInfo.InvariantCulture));
+        if (query.Search is not null) activity?.SetTag("erp.search", query.Search);
+        if (query.Kind is not null) activity?.SetTag("erp.kind", query.Kind.ToString());
+        if (query.IsCustomer is not null) activity?.SetTag("erp.is_customer", query.IsCustomer.Value.ToString(CultureInfo.InvariantCulture));
+        if (query.IsSupplier is not null) activity?.SetTag("erp.is_supplier", query.IsSupplier.Value.ToString(CultureInfo.InvariantCulture));
+
         ValidateQuery(query);
-        var contacts = database.Contacts.AsNoTracking();
-        if (!query.IncludeArchived) contacts = contacts.Where(x => !x.IsArchived);
-        if (query.Kind is not null) contacts = contacts.Where(x => x.Kind == query.Kind);
-        if (query.IsCustomer is not null) contacts = contacts.Where(x => x.IsCustomer == query.IsCustomer);
-        if (query.IsSupplier is not null) contacts = contacts.Where(x => x.IsSupplier == query.IsSupplier);
+
+        var tenantId = RequiredTenant();
+        var companyId = RequiredCompany();
+        var includeArchived = query.IncludeArchived;
+
+        // Build query with base filtering (no compiled queries due to query filter compatibility)
+        IQueryable<Contact> contactsQuery = database.Contacts.AsNoTracking()
+            .Where(c => c.TenantId == tenantId && c.CompanyId == companyId && (includeArchived || !c.IsArchived));
+
+        if (query.Kind is not null)
+        {
+            contactsQuery = contactsQuery.Where(c => c.Kind == query.Kind.Value);
+        }
+        if (query.IsCustomer is not null)
+        {
+            contactsQuery = contactsQuery.Where(c => c.IsCustomer == query.IsCustomer.Value);
+        }
+        if (query.IsSupplier is not null)
+        {
+            contactsQuery = contactsQuery.Where(c => c.IsSupplier == query.IsSupplier.Value);
+        }
+
+        // Apply search filter (cannot be compiled due to dynamic search term)
         if (!string.IsNullOrWhiteSpace(query.Search))
         {
             var search = query.Search.Trim();
-            contacts = contacts.Where(x => EF.Functions.ILike(x.DisplayName, $"%{search}%") ||
+            contactsQuery = contactsQuery.Where(x => EF.Functions.ILike(x.DisplayName, $"%{search}%") ||
                 (x.Email != null && EF.Functions.ILike(x.Email, $"%{search}%")) ||
                 (x.Phone != null && EF.Functions.ILike(x.Phone, $"%{search}%")) ||
                 x.EmailAddresses.Any(email => EF.Functions.ILike(email.Address, $"%{search}%")) ||
                 x.PhoneNumbers.Any(phone => EF.Functions.ILike(phone.Number, $"%{search}%")) ||
                 (x.TaxNumber != null && EF.Functions.ILike(x.TaxNumber, $"%{search}%")));
         }
-        contacts = (query.Sort.ToLowerInvariant(), query.Descending) switch
+
+        // Apply sorting
+        contactsQuery = (query.Sort.ToLowerInvariant(), query.Descending) switch
         {
-            ("created", false) => contacts.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id),
-            ("created", true) => contacts.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id),
-            ("updated", false) => contacts.OrderBy(x => x.UpdatedAtUtc).ThenBy(x => x.Id),
-            ("updated", true) => contacts.OrderByDescending(x => x.UpdatedAtUtc).ThenByDescending(x => x.Id),
-            ("name", true) => contacts.OrderByDescending(x => x.DisplayName).ThenByDescending(x => x.Id),
-            _ => contacts.OrderBy(x => x.DisplayName).ThenBy(x => x.Id)
+            ("created", false) => contactsQuery.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id),
+            ("created", true) => contactsQuery.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id),
+            ("updated", false) => contactsQuery.OrderBy(x => x.UpdatedAtUtc).ThenBy(x => x.Id),
+            ("updated", true) => contactsQuery.OrderByDescending(x => x.UpdatedAtUtc).ThenByDescending(x => x.Id),
+            ("name", true) => contactsQuery.OrderByDescending(x => x.DisplayName).ThenByDescending(x => x.Id),
+            _ => contactsQuery.OrderBy(x => x.DisplayName).ThenBy(x => x.Id)
         };
-        var total = await contacts.CountAsync(cancellationToken);
-        var entities = await contacts.Skip((query.Page - 1) * query.PageSize).Take(query.PageSize)
+
+        var total = await contactsQuery.CountAsync(cancellationToken);
+        var entities = await contactsQuery.Skip((query.Page - 1) * query.PageSize).Take(query.PageSize)
             .Include(x => x.EmailAddresses).Include(x => x.PhoneNumbers).ToListAsync(cancellationToken);
         var items = entities.Select(ToDto).ToList();
+
+        activity?.SetTag("erp.total", total.ToString(CultureInfo.InvariantCulture));
+        activity?.SetTag("erp.result_count", items.Count.ToString(CultureInfo.InvariantCulture));
+
+        ContactsLog.SearchExecuted(logger, query.Page, query.PageSize, total);
+        ContactsMetrics.SearchesExecuted.Add(1);
+        ContactsMetrics.SearchResultCount.Record(items.Count);
+
         return new(query.Page, query.PageSize, total, items);
     }
 
-    public async Task<ContactDto?> GetAsync(Guid id, CancellationToken cancellationToken) =>
-        (await database.Contacts.AsNoTracking().Include(x => x.EmailAddresses).Include(x => x.PhoneNumbers)
-            .SingleOrDefaultAsync(x => x.Id == id, cancellationToken)) is { } contact ? ToDto(contact) : null;
+    public async Task<ContactDto?> GetAsync(Guid id, CancellationToken cancellationToken)
+    {
+        using var activity = ActivitySources.Contacts.StartActivity("Contacts.Get", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "contacts");
+        activity?.SetTag("erp.operation", "get");
+        activity?.SetTag("erp.contact_id", id.ToString());
+
+        var contact = await database.Contacts.AsNoTracking().Include(x => x.EmailAddresses).Include(x => x.PhoneNumbers)
+            .SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
+
+        if (contact is not null)
+        {
+            activity?.SetTag("erp.kind", contact.Kind.ToString());
+            activity?.SetTag("erp.display_name", contact.DisplayName);
+        }
+
+        return contact is { } c ? ToDto(c) : null;
+    }
 
     public async Task<ContactDto> CreateAsync(ContactRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Contacts.StartActivity("Contacts.Create", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "contacts");
+        activity?.SetTag("erp.operation", "create");
+        activity?.SetTag("erp.kind", request.Kind.ToString());
+        activity?.SetTag("erp.display_name", request.DisplayName?.Trim() ?? "");
+        activity?.SetTag("erp.is_customer", request.IsCustomer.ToString(CultureInfo.InvariantCulture));
+        activity?.SetTag("erp.is_supplier", request.IsSupplier.ToString(CultureInfo.InvariantCulture));
+
         var values = Validate(request);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<ContactsDbContext>();
         var now = clock.UtcNow;
         var contactId = Guid.NewGuid();
         var contact = new Contact
@@ -100,20 +167,33 @@ public sealed class ContactService(
             UpdatedBy = CurrentUserId(),
             ConcurrencyStamp = NewStamp()
         };
-        database.Contacts.Add(contact);
-        await database.SaveChangesAsync(cancellationToken);
+        txDb.Contacts.Add(contact);
+        await SaveAsync(txDb, cancellationToken);
         await AuditAsync("contacts.created", contact, null, cancellationToken);
         var result = ToDto(contact);
+
+        activity?.SetTag("erp.contact_id", contact.Id.ToString());
+
+        var userId = CurrentUserId();
+        ContactsLog.ContactCreated(logger, contact.Id, request.Kind.ToString(), contact.DisplayName, contact.IsCustomer, contact.IsSupplier);
+        ContactsMetrics.ContactsCreated.Add(1);
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
     public async Task<ContactDto> UpdateAsync(Guid id, ContactRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Contacts.StartActivity("Contacts.Update", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "contacts");
+        activity?.SetTag("erp.operation", "update");
+        activity?.SetTag("erp.contact_id", id.ToString());
+
         if (string.IsNullOrWhiteSpace(request.ConcurrencyStamp)) throw Validation("concurrencyStamp", "Concurrency stamp is required.");
         var values = Validate(request);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var contact = await database.Contacts.Include(x => x.EmailAddresses).Include(x => x.PhoneNumbers)
+        var txDb = transaction.GetEnlistedContext<ContactsDbContext>();
+        var contact = await txDb.Contacts.Include(x => x.EmailAddresses).Include(x => x.PhoneNumbers)
             .SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
             ?? throw new KeyNotFoundException("Contact was not found.");
         if (!StringComparer.Ordinal.Equals(contact.ConcurrencyStamp, request.ConcurrencyStamp)) throw new ContactConcurrencyException();
@@ -125,40 +205,68 @@ public sealed class ContactService(
         contact.IsCustomer = values.IsCustomer; contact.IsSupplier = values.IsSupplier;
         ApplyAddress(contact.BillingAddress, values.BillingAddress);
         ApplyAddress(contact.ShippingAddress, values.ShippingAddress);
-        database.ContactEmails.RemoveRange(contact.EmailAddresses);
-        database.ContactPhones.RemoveRange(contact.PhoneNumbers);
-        database.ContactEmails.AddRange(BuildEmails(values, contact.TenantId, contact.CompanyId, contact.Id));
-        database.ContactPhones.AddRange(BuildPhones(values, contact.TenantId, contact.CompanyId, contact.Id));
+        txDb.ContactEmails.RemoveRange(contact.EmailAddresses);
+        txDb.ContactPhones.RemoveRange(contact.PhoneNumbers);
+        txDb.ContactEmails.AddRange(BuildEmails(values, contact.TenantId, contact.CompanyId, contact.Id));
+        txDb.ContactPhones.AddRange(BuildPhones(values, contact.TenantId, contact.CompanyId, contact.Id));
         contact.UpdatedBy = CurrentUserId();
         contact.UpdatedAtUtc = clock.UtcNow; contact.ConcurrencyStamp = NewStamp();
-        await SaveWithConcurrencyAsync(cancellationToken);
-        database.ChangeTracker.Clear();
-        contact = await database.Contacts.Include(x => x.EmailAddresses).Include(x => x.PhoneNumbers)
+        await SaveAsync(txDb, cancellationToken);
+        txDb.ChangeTracker.Clear();
+        contact = await txDb.Contacts.Include(x => x.EmailAddresses).Include(x => x.PhoneNumbers)
             .SingleAsync(x => x.Id == id, cancellationToken);
         await AuditAsync("contacts.updated", contact, before, cancellationToken);
         var result = ToDto(contact);
+
+        var userId = CurrentUserId();
+        ContactsLog.ContactUpdated(logger, id, contact.DisplayName, userId);
+        ContactsMetrics.ContactsUpdated.Add(1);
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
     public async Task<ContactDto> SetArchivedAsync(Guid id, string concurrencyStamp, bool archived, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Contacts.StartActivity(archived ? "Contacts.Archive" : "Contacts.Reactivate", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "contacts");
+        activity?.SetTag("erp.operation", archived ? "archive" : "reactivate");
+        activity?.SetTag("erp.contact_id", id.ToString());
+
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var contact = await database.Contacts.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+        var txDb = transaction.GetEnlistedContext<ContactsDbContext>();
+        var contact = await txDb.Contacts.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
             ?? throw new KeyNotFoundException("Contact was not found.");
         if (!StringComparer.Ordinal.Equals(contact.ConcurrencyStamp, concurrencyStamp)) throw new ContactConcurrencyException();
         var before = JsonSerializer.Serialize(ToDto(contact));
         contact.IsArchived = archived; contact.UpdatedAtUtc = clock.UtcNow; contact.ConcurrencyStamp = NewStamp();
         contact.UpdatedBy = CurrentUserId();
-        await SaveWithConcurrencyAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         await AuditAsync(archived ? "contacts.archived" : "contacts.reactivated", contact, before, cancellationToken);
         var result = ToDto(contact);
+
+        var userId = CurrentUserId();
+        if (archived)
+        {
+            ContactsLog.ContactArchived(logger, id, userId);
+            ContactsMetrics.ContactsArchived.Add(1);
+        }
+        else
+        {
+            ContactsLog.ContactReactivated(logger, id, userId);
+            ContactsMetrics.ContactsReactivated.Add(1);
+        }
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
     public async Task<CsvImportResult> ImportCsvAsync(Stream csv, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Contacts.StartActivity("Contacts.ImportCsv", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "contacts");
+        activity?.SetTag("erp.operation", "import_csv");
+
         using var reader = new StreamReader(csv, Encoding.UTF8, true, leaveOpen: true);
         var header = await reader.ReadLineAsync(cancellationToken);
         if (header is null) return new(0, ["CSV is empty."]);
@@ -188,12 +296,26 @@ public sealed class ContactService(
                 errors.Add($"Line {lineNumber}: {exception.Message}");
             }
         }
+
+        activity?.SetTag("erp.imported", imported.ToString(CultureInfo.InvariantCulture));
+        activity?.SetTag("erp.errors", errors.Count.ToString(CultureInfo.InvariantCulture));
+
+        ContactsLog.CsvImportCompleted(logger, imported, errors.Count);
+        ContactsMetrics.CsvImportsCompleted.Add(1);
+        ContactsMetrics.CsvImportedCount.Record(imported);
+        ContactsMetrics.CsvImportErrors.Record(errors.Count);
+
         return new(imported, errors);
     }
 
     public async Task<string> ExportCsvAsync(ContactQuery query, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Contacts.StartActivity("Contacts.ExportCsv", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "contacts");
+        activity?.SetTag("erp.operation", "export_csv");
+
         var builder = new StringBuilder("kind,displayName,firstName,lastName,organizationName,legalName,email,phone,website,taxNumber,isCustomer,isSupplier,notes,isArchived\r\n");
+        var totalExported = 0;
         for (var pageNumber = 1; ; pageNumber++)
         {
             var page = await SearchAsync(query with { Page = pageNumber, PageSize = 100 }, cancellationToken);
@@ -202,15 +324,27 @@ public sealed class ContactService(
                     item.OrganizationName, item.LegalName, item.Email, item.Phone, item.Website, item.TaxNumber,
                     item.IsCustomer.ToString(CultureInfo.InvariantCulture), item.IsSupplier.ToString(CultureInfo.InvariantCulture),
                     item.Notes, item.IsArchived.ToString(CultureInfo.InvariantCulture) }.Select(Csv)));
+            totalExported += page.Items.Count;
             if (page.Page * page.PageSize >= page.Total) break;
         }
+
+        activity?.SetTag("erp.exported", totalExported.ToString(CultureInfo.InvariantCulture));
+
+        ContactsLog.CsvExportCompleted(logger, totalExported);
+        ContactsMetrics.CsvExportsCompleted.Add(1);
+
         return builder.ToString();
     }
 
     public async Task ExportCsvAsync(ContactQuery query, Stream destination, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Contacts.StartActivity("Contacts.ExportCsvStream", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "contacts");
+        activity?.SetTag("erp.operation", "export_csv_stream");
+
         await using var writer = new StreamWriter(destination, new UTF8Encoding(false), leaveOpen: true);
         await writer.WriteLineAsync("kind,displayName,firstName,lastName,organizationName,legalName,email,phone,website,taxNumber,isCustomer,isSupplier,notes,isArchived".AsMemory(), cancellationToken);
+        var totalExported = 0;
         for (var pageNumber = 1; ; pageNumber++)
         {
             var page = await SearchAsync(query with { Page = pageNumber, PageSize = 100 }, cancellationToken);
@@ -222,14 +356,20 @@ public sealed class ContactService(
                     item.Notes, item.IsArchived.ToString(CultureInfo.InvariantCulture) }.Select(Csv));
                 await writer.WriteLineAsync(line.AsMemory(), cancellationToken);
             }
+            totalExported += page.Items.Count;
             await writer.FlushAsync(cancellationToken);
             if (page.Page * page.PageSize >= page.Total) break;
         }
+
+        activity?.SetTag("erp.exported", totalExported.ToString(CultureInfo.InvariantCulture));
+
+        ContactsLog.CsvExportCompleted(logger, totalExported);
+        ContactsMetrics.CsvExportsCompleted.Add(1);
     }
 
-    private async Task SaveWithConcurrencyAsync(CancellationToken cancellationToken)
+    private static async Task SaveAsync(ContactsDbContext txDb, CancellationToken cancellationToken)
     {
-        try { await database.SaveChangesAsync(cancellationToken); }
+        try { await txDb.SaveChangesAsync(cancellationToken); }
         catch (DbUpdateConcurrencyException exception)
         {
             throw new ContactConcurrencyException(string.Join(",", exception.Entries.Select(entry => entry.Metadata.DisplayName())));

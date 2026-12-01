@@ -2,6 +2,7 @@ using Erp.Abstractions.Context;
 using Erp.Abstractions.Persistence;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Design;
 using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Erp.Modules.Contacts;
@@ -121,4 +122,14 @@ public sealed class ContactsDbContext(
         ContactPhoneNumber value => (value.TenantId, value.CompanyId),
         _ => default
     };
+}
+
+public sealed class ContactsDesignTimeFactory : IDesignTimeDbContextFactory<ContactsDbContext>
+{
+    public ContactsDbContext CreateDbContext(string[] args)
+    {
+        var optionsBuilder = new DbContextOptionsBuilder<ContactsDbContext>()
+            .UseNpgsql("Host=localhost;Database=erp_design;Username=erp;Password=design_only");
+        return new ContactsDbContext(optionsBuilder.Options);
+    }
 }
