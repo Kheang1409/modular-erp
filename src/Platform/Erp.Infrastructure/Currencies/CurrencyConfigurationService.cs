@@ -50,8 +50,9 @@ public sealed partial class CurrencyConfigurationService(
         if (request.MinorUnits is < 0 or > 6) throw new ArgumentException("Currency minor units must be between 0 and 6.", nameof(request));
 
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        await LockCompanyAsync(tenantId, companyId, cancellationToken);
-        var currency = await database.CompanyCurrencies.SingleOrDefaultAsync(
+        var txDb = transaction.GetEnlistedContext<PlatformDbContext>();
+        await LockCompanyAsync(txDb, tenantId, companyId, cancellationToken);
+        var currency = await txDb.CompanyCurrencies.SingleOrDefaultAsync(
             x => x.CompanyId == companyId && x.Code == code, cancellationToken);
         if (currency is null)
         {
@@ -68,7 +69,7 @@ public sealed partial class CurrencyConfigurationService(
                 IsActive = request.IsActive,
                 ConcurrencyStamp = Guid.NewGuid().ToString("N")
             };
-            database.CompanyCurrencies.Add(currency);
+            txDb.CompanyCurrencies.Add(currency);
             auditLog.Append(new("currency.configured", "Currency", code, null, null,
                 JsonSerializer.Serialize(new { currency.Code, currency.Name, currency.Symbol, currency.MinorUnits, currency.IsActive })));
         }
@@ -76,7 +77,7 @@ public sealed partial class CurrencyConfigurationService(
         {
             if (!string.Equals(currency.ConcurrencyStamp, request.ConcurrencyStamp, StringComparison.Ordinal))
                 throw new InvalidOperationException("The currency changed after it was loaded. Refresh and try again.");
-            var baseCode = await database.Companies.Where(x => x.Id == companyId).Select(x => x.BaseCurrencyCode).SingleAsync(cancellationToken);
+            var baseCode = await txDb.Companies.Where(x => x.Id == companyId).Select(x => x.BaseCurrencyCode).SingleAsync(cancellationToken);
             if (!request.IsActive && code == baseCode)
                 throw new InvalidOperationException("The base currency cannot be deactivated.");
             var before = JsonSerializer.Serialize(new { currency.Name, currency.Symbol, currency.MinorUnits, currency.IsActive });
@@ -88,7 +89,7 @@ public sealed partial class CurrencyConfigurationService(
             auditLog.Append(new("currency.changed", "Currency", code, null, before,
                 JsonSerializer.Serialize(new { currency.Name, currency.Symbol, currency.MinorUnits, currency.IsActive })));
         }
-        await SaveAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         var result = new CurrencyDefinition(currency.Code, currency.Name, currency.Symbol, currency.MinorUnits, currency.IsActive, currency.ConcurrencyStamp);
         await transaction.CommitAsync(cancellationToken);
         return result;
@@ -101,16 +102,17 @@ public sealed partial class CurrencyConfigurationService(
         var code = NormalizeCode(request.Code);
         var expected = NormalizeCode(request.ExpectedBaseCurrencyCode);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        await LockCompanyAsync(tenantId, companyId, cancellationToken);
-        if (!await database.CompanyCurrencies.AnyAsync(x => x.CompanyId == companyId && x.Code == code && x.IsActive, cancellationToken))
+        var txDb = transaction.GetEnlistedContext<PlatformDbContext>();
+        await LockCompanyAsync(txDb, tenantId, companyId, cancellationToken);
+        if (!await txDb.CompanyCurrencies.AnyAsync(x => x.CompanyId == companyId && x.Code == code && x.IsActive, cancellationToken))
             throw new ArgumentException("The base currency must be configured and active.", nameof(request));
-        var affected = await database.Companies
+        var affected = await txDb.Companies
             .Where(x => x.Id == companyId && x.BaseCurrencyCode == expected)
             .ExecuteUpdateAsync(update => update.SetProperty(x => x.BaseCurrencyCode, code), cancellationToken);
         if (affected == 0) throw new InvalidOperationException("The base currency changed after it was loaded. Refresh and try again.");
         auditLog.Append(new("currency.base.changed", "Company", companyId.ToString(), null,
             JsonSerializer.Serialize(new { BaseCurrencyCode = expected }), JsonSerializer.Serialize(new { BaseCurrencyCode = code })));
-        await database.SaveChangesAsync(cancellationToken);
+        await txDb.SaveChangesAsync(cancellationToken);
         var result = await GetAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return result;
@@ -125,13 +127,14 @@ public sealed partial class CurrencyConfigurationService(
         if (from == to) throw new ArgumentException("Exchange-rate currencies must be different.", nameof(request));
         if (request.Rate <= 0) throw new ArgumentException("Exchange rate must be greater than zero.", nameof(request));
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        await LockCompanyAsync(tenantId, companyId, cancellationToken);
-        var activeCodes = await database.CompanyCurrencies
+        var txDb = transaction.GetEnlistedContext<PlatformDbContext>();
+        await LockCompanyAsync(txDb, tenantId, companyId, cancellationToken);
+        var activeCodes = await txDb.CompanyCurrencies
             .Where(x => x.CompanyId == companyId && x.IsActive && (x.Code == from || x.Code == to))
             .Select(x => x.Code).ToListAsync(cancellationToken);
         if (!activeCodes.Contains(from) || !activeCodes.Contains(to))
             throw new ArgumentException("Both exchange-rate currencies must be configured and active.", nameof(request));
-        if (await database.CompanyExchangeRates.AnyAsync(x => x.CompanyId == companyId && x.FromCurrencyCode == from && x.ToCurrencyCode == to && x.EffectiveDate == request.EffectiveDate, cancellationToken))
+        if (await txDb.CompanyExchangeRates.AnyAsync(x => x.CompanyId == companyId && x.FromCurrencyCode == from && x.ToCurrencyCode == to && x.EffectiveDate == request.EffectiveDate, cancellationToken))
             throw new InvalidOperationException("An exchange rate already exists for this currency pair and effective date.");
         var rate = new CompanyExchangeRate
         {
@@ -143,20 +146,20 @@ public sealed partial class CurrencyConfigurationService(
             Rate = request.Rate,
             EffectiveDate = request.EffectiveDate
         };
-        database.CompanyExchangeRates.Add(rate);
+        txDb.CompanyExchangeRates.Add(rate);
         auditLog.Append(new("exchange_rate.created", "ExchangeRate", rate.Id.ToString(), null, null,
             JsonSerializer.Serialize(new { From = from, To = to, rate.Rate, rate.EffectiveDate })));
-        await SaveAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         var result = new ExchangeRateDefinition(rate.Id, from, to, rate.Rate, rate.EffectiveDate);
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
-    private async Task LockCompanyAsync(Guid tenantId, Guid companyId, CancellationToken cancellationToken)
+    private static async Task LockCompanyAsync(PlatformDbContext txDb, Guid tenantId, Guid companyId, CancellationToken cancellationToken)
     {
         // Serialize currency writes for this company before checking active/base state.
         // The lock follows the existing transaction's lifetime, including an outer scope.
-        var company = await database.Companies.FromSqlInterpolated($"""
+        var company = await txDb.Companies.FromSqlInterpolated($"""
             SELECT * FROM platform.companies
             WHERE "TenantId" = {tenantId} AND "Id" = {companyId}
             FOR UPDATE
@@ -176,9 +179,9 @@ public sealed partial class CurrencyConfigurationService(
         return code;
     }
 
-    private async Task SaveAsync(CancellationToken cancellationToken)
+    private static async Task SaveAsync(PlatformDbContext txDb, CancellationToken cancellationToken)
     {
-        try { await database.SaveChangesAsync(cancellationToken); }
+        try { await txDb.SaveChangesAsync(cancellationToken); }
         catch (DbUpdateConcurrencyException exception) { throw new InvalidOperationException("The currency changed after it was loaded. Refresh and try again.", exception); }
         catch (DbUpdateException exception) when (exception.InnerException?.Message.Contains("duplicate key", StringComparison.OrdinalIgnoreCase) == true)
         { throw new InvalidOperationException("The currency configuration conflicts with an existing record.", exception); }

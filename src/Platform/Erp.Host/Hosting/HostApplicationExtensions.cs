@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using System.Threading.RateLimiting;
 using System.Net;
 using System.Security.Claims;
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Modules;
 using Erp.Infrastructure;
+using Erp.Infrastructure.Observability;
 using Erp.ModuleSystem;
 using Erp.Modules.Sample;
 using Erp.Modules.Contacts;
@@ -21,9 +23,14 @@ using Erp.Web;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Exporter.OpenTelemetryProtocol;
+using OpenTelemetry;
 using Erp.Infrastructure.Operations;
 using Npgsql;
 
@@ -86,9 +93,25 @@ public static class HostApplicationExtensions
                     }));
         });
 
+        // Configure HSTS for production
+        if (!builder.Environment.IsDevelopment())
+        {
+            builder.Services.AddHsts(options =>
+            {
+                options.MaxAge = TimeSpan.FromDays(365); // 1 year
+                options.IncludeSubDomains = true;
+                options.Preload = true;
+            });
+        }
+
         var modules = builder.Services.AddErpModules(
             builder.Configuration, typeof(SampleModule).Assembly, typeof(ContactsModule).Assembly,
             typeof(ProductsModule).Assembly, typeof(CrmModule).Assembly, typeof(SalesModule).Assembly, typeof(PurchasingModule).Assembly, typeof(InventoryModule).Assembly, typeof(AccountingModule).Assembly, typeof(ReportingModule).Assembly, typeof(HcmModule).Assembly, typeof(ManufacturingModule).Assembly, typeof(ProjectsModule).Assembly);
+
+        // Register PayWay health check after Accounting module is available
+        builder.Services.AddHealthChecks()
+            .AddCheck<Erp.Modules.Accounting.PayWayHealthCheck>("payway", tags: ["degraded"], timeout: TimeSpan.FromSeconds(3));
+
         modules.Permissions.Add(new(PlatformPermissions.OrganizationRead, "View organization context", "erp.platform"));
         modules.Permissions.Add(new(PlatformPermissions.OrganizationManage, "Create and manage companies", "erp.platform"));
         modules.Permissions.Add(new(PlatformPermissions.SecurityManage, "Manage roles and permissions", "erp.platform"));
@@ -122,17 +145,193 @@ public static class HostApplicationExtensions
         builder.Services.AddErpInfrastructure(builder.Configuration, modules.Permissions);
         builder.Services.AddScoped<Microsoft.AspNetCore.Components.Authorization.AuthenticationStateProvider, Erp.Web.Security.RevalidatingAuthenticationStateProvider>();
 
-        builder.Services.AddOpenTelemetry()
-            .ConfigureResource(resource => resource.AddService("Erp.Host"))
-            .WithTracing(tracing => tracing.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddNpgsql().AddOtlpExporter())
-            .WithMetrics(metrics => metrics.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddRuntimeInstrumentation().AddNpgsqlInstrumentation().AddMeter(QueueMetricsCollector.MeterName).AddOtlpExporter());
+        // Configure OpenTelemetry with comprehensive observability
+        ConfigureOpenTelemetry(builder);
         return modules;
+    }
+
+    private static void ConfigureOpenTelemetry(WebApplicationBuilder builder)
+    {
+        var otelSection = builder.Configuration.GetSection("OpenTelemetry");
+        var serviceName = otelSection["ServiceName"] ?? "Erp.Host";
+        var environment = builder.Environment.EnvironmentName;
+        var version = typeof(HostApplicationExtensions).Assembly.GetName().Version?.ToString() ?? "unknown";
+
+        var samplingRatio = builder.Environment.IsDevelopment()
+            ? 1.0
+            : otelSection.GetValue("SamplingRatio", 0.1);
+
+        var otlpEndpoint = otelSection["Endpoint"];
+        var otlpProtocol = otelSection["Protocol"] ?? "Grpc";
+        var otlpHeaders = otelSection.GetSection("Headers").Get<Dictionary<string, string>>() ?? new();
+        var otlpTimeout = TimeSpan.FromSeconds(otelSection.GetValue("TimeoutSeconds", 10));
+        var maxQueueSize = otelSection.GetValue("MaxQueueSize", 2048);
+        var maxBatchSize = otelSection.GetValue("MaxBatchSize", 512);
+        var scheduleDelay = TimeSpan.FromMilliseconds(otelSection.GetValue("ScheduleDelayMilliseconds", 5000));
+
+        builder.Services.AddOpenTelemetry()
+            .ConfigureResource(resource => resource
+                .AddService(serviceName, serviceVersion: version)
+                .AddAttributes(new Dictionary<string, object>
+                {
+                    ["deployment.environment"] = environment,
+                    ["service.namespace"] = "erp",
+                }))
+            .WithTracing(tracing =>
+            {
+                tracing.SetSampler(new TraceIdRatioBasedSampler(samplingRatio));
+
+                tracing.AddAspNetCoreInstrumentation(options =>
+                {
+                    options.RecordException = true;
+                    options.Filter = ctx => !IsHealthCheckRequest(ctx.Request);
+                    options.EnrichWithHttpRequest = (activity, request) =>
+                    {
+                        activity.SetTag("erp.correlation_id", request.Headers["X-Correlation-ID"].ToString());
+                        activity.SetTag("http.request.header.x-correlation-id", request.Headers["X-Correlation-ID"].ToString());
+                    };
+                    options.EnrichWithHttpResponse = (activity, response) =>
+                    {
+                        activity.SetTag("http.response.header.x-correlation-id", response.Headers["X-Correlation-ID"].ToString());
+                    };
+                })
+                .AddHttpClientInstrumentation(options =>
+                {
+                    options.RecordException = true;
+                    options.EnrichWithHttpRequestMessage = (activity, request) =>
+                    {
+                        // Redact sensitive headers
+                        RedactSensitiveHeaders(activity, request.Headers);
+                        // Redact query parameters from URL
+                        if (request.RequestUri != null)
+                        {
+                            activity.SetTag("http.url", RedactUrlQuery(request.RequestUri));
+                        }
+                    };
+                    options.EnrichWithHttpResponseMessage = (activity, response) =>
+                    {
+                        RedactSensitiveHeaders(activity, response.Headers);
+                    };
+                })
+                .AddNpgsql()
+                .AddSource(ActivitySources.Accounting.Name)
+                .AddSource(ActivitySources.Crm.Name)
+                .AddSource(ActivitySources.Inventory.Name)
+                .AddSource(ActivitySources.Hcm.Name)
+                .AddSource(ActivitySources.Manufacturing.Name)
+                .AddSource(ActivitySources.Projects.Name)
+                .AddSource(ActivitySources.Reporting.Name)
+                .AddSource(ActivitySources.Contacts.Name)
+                .AddSource(ActivitySources.Products.Name)
+                .AddSource(ActivitySources.Sales.Name)
+                .AddSource(ActivitySources.Purchasing.Name)
+                .AddSource("Erp.Operations") // Background jobs and outbox
+                .AddProcessor(new RedactionProcessor())
+                .AddOtlpExporter(ConfigureOtlpTraceExporter);
+            })
+            .WithMetrics(metrics =>
+            {
+                metrics.AddHttpClientInstrumentation()
+                .AddRuntimeInstrumentation()
+                .AddNpgsqlInstrumentation()
+                .AddMeter(QueueMetricsCollector.MeterName)
+                .AddMeter(Meters.Accounting.Name)
+                .AddMeter(Meters.Crm.Name)
+                .AddMeter(Meters.Inventory.Name)
+                .AddMeter(Meters.Hcm.Name)
+                .AddMeter(Meters.Manufacturing.Name)
+                .AddMeter(Meters.Projects.Name)
+                .AddMeter(Meters.Reporting.Name)
+                .AddMeter(Meters.Contacts.Name)
+                .AddMeter(Meters.Products.Name)
+                .AddMeter(Meters.Sales.Name)
+                .AddMeter(Meters.Purchasing.Name)
+                .AddMeter(Meters.BackgroundJobs.Name)
+                .AddMeter(Meters.Platform.Name)
+                .AddOtlpExporter(ConfigureOtlpMetricExporter);
+            });
+
+        // Register shutdown flush for telemetry
+        builder.Services.AddHostedService<TelemetryFlushService>();
+
+        void ConfigureOtlpTraceExporter(OtlpExporterOptions options)
+        {
+            ConfigureOtlpExporterCommon(options);
+        }
+
+        void ConfigureOtlpMetricExporter(OtlpExporterOptions options)
+        {
+            ConfigureOtlpExporterCommon(options);
+        }
+
+        void ConfigureOtlpExporterCommon(OtlpExporterOptions options)
+        {
+            if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+            {
+                options.Endpoint = new Uri(otlpEndpoint);
+                options.Protocol = Enum.Parse<OtlpExportProtocol>(otlpProtocol, true);
+                // Headers is a string in 1.12.0: "key1=value1,key2=value2"
+                if (otlpHeaders.Count > 0)
+                {
+                    options.Headers = string.Join(",", otlpHeaders.Select(h => $"{h.Key}={h.Value}"));
+                }
+                // Timeout is not available on OtlpExporterOptions in 1.12.0
+            }
+            else if (builder.Environment.IsDevelopment())
+            {
+                // Default to local collector in development
+                options.Endpoint = new Uri("http://localhost:4317");
+                options.Protocol = OtlpExportProtocol.Grpc;
+            }
+        }
+
+        static bool IsHealthCheckRequest(HttpRequest request)
+        {
+            return request.Path.StartsWithSegments("/health");
+        }
+
+        static void RedactSensitiveHeaders(Activity activity, IEnumerable<KeyValuePair<string, IEnumerable<string>>> headers)
+        {
+            var sensitiveHeaders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Auth-Token",
+                "Proxy-Authorization", "WWW-Authenticate", "Authentication"
+            };
+
+            foreach (var header in headers)
+            {
+                if (sensitiveHeaders.Contains(header.Key))
+                {
+                    activity.SetTag($"http.request.header.{header.Key.ToLowerInvariant()}", "[REDACTED]");
+                }
+            }
+        }
+
+        static string RedactUrlQuery(Uri uri)
+        {
+            // Keep only scheme, host, port, and path; strip query and fragment
+            var builder = new UriBuilder(uri)
+            {
+                Query = "",
+                Fragment = ""
+            };
+            return builder.Uri.ToString();
+        }
     }
 
     public static WebApplication UseErpHost(this WebApplication app)
     {
         app.UseForwardedHeaders();
-        if (!app.Environment.IsDevelopment()) app.UseHsts();
+
+        // HSTS is configured in AddErpHost and applied via middleware
+        if (!app.Environment.IsDevelopment())
+        {
+            app.UseHsts();
+        }
+
+        // Add CSP nonce middleware early in the pipeline
+        app.UseMiddleware<CspNonceMiddleware>();
+
         app.Use(async (context, next) =>
         {
             const string correlationHeader = "X-Correlation-ID";
@@ -141,7 +340,7 @@ public static class HostApplicationExtensions
             context.Response.OnStarting(() =>
             {
                 context.Response.Headers[correlationHeader] = context.TraceIdentifier;
-                SecurityHeaderPolicy.Apply(context.Response.Headers);
+                SecurityHeaderPolicy.Apply(context.Response.Headers, context);
                 return Task.CompletedTask;
             });
             await next(context);

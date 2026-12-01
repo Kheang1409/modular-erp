@@ -12,6 +12,7 @@ using Erp.Infrastructure.Security;
 using Erp.Infrastructure.Sequences;
 using Erp.Infrastructure.Currencies;
 using Erp.Infrastructure.Files;
+using Erp.Infrastructure.HealthChecks;
 using Amazon.Runtime;
 using Amazon.S3;
 using Erp.Abstractions.Jobs;
@@ -29,6 +30,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Options;
 
 namespace Erp.Infrastructure;
 
@@ -42,10 +45,22 @@ public static class DependencyInjection
         var connectionString = configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
 
-        services.AddScoped<IRelationalDatabaseSession>(_ => new RelationalDatabaseSession(connectionString));
-        services.AddDbContext<PlatformDbContext>((serviceProvider, options) => options.UseNpgsql(
-            serviceProvider.GetRequiredService<IRelationalDatabaseSession>().Connection));
+        // Platform DbContext with pooling for request-scoped operations
+        services.AddDbContextPool<PlatformDbContext>((serviceProvider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "platform"));
+            options.EnableSensitiveDataLogging(false);
+        });
+
+        // Platform DbContext factory for background jobs and transaction coordination
+        services.AddPooledDbContextFactory<PlatformDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "platform"));
+            options.EnableSensitiveDataLogging(false);
+        });
+
         services.AddScoped<IBusinessTransactionCoordinator, BusinessTransactionCoordinator>();
+
         services.AddIdentityCore<ApplicationUser>(options =>
         {
             options.Password.RequiredLength = 12;
@@ -104,7 +119,21 @@ public static class DependencyInjection
         services.AddScoped<ISequenceService, PostgresSequenceService>();
         services.AddScoped<ICurrencyConfigurationService, CurrencyConfigurationService>();
         services.Configure<FileStorageOptions>(configuration.GetSection(FileStorageOptions.SectionName));
-        services.TryAddSingleton<IFileMalwareScanner, UnavailableFileMalwareScanner>();
+        services.Configure<ClamAvOptions>(configuration.GetSection(ClamAvOptions.SectionName));
+
+        // Register ClamAV scanner if enabled, otherwise use unavailable scanner
+        services.AddSingleton<IFileMalwareScanner>(serviceProvider =>
+        {
+            var clamAvOptions = serviceProvider.GetRequiredService<IOptions<ClamAvOptions>>().Value;
+            if (clamAvOptions.Enabled)
+            {
+                return serviceProvider.GetRequiredService<ClamAvFileMalwareScanner>();
+            }
+            return new UnavailableFileMalwareScanner();
+        });
+
+        // Register ClamAV scanner as a separate service for conditional resolution
+        services.TryAddSingleton<ClamAvFileMalwareScanner>();
         services.AddSingleton<IFileStorage>(serviceProvider =>
         {
             var options = serviceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<FileStorageOptions>>().Value;
@@ -138,7 +167,13 @@ public static class DependencyInjection
         services.AddScoped<IOutboxWriter, PostgresOutboxWriter>();
         services.AddHostedService<PostgresOutboxWorker>();
         services.AddSingleton<IClock, Erp.Core.SystemClock>();
-        services.AddHealthChecks().AddDbContextCheck<PlatformDbContext>("postgres", tags: ["ready"]);
+
+        // Register health checks
+        services.AddHealthChecks()
+            .AddDbContextCheck<PlatformDbContext>("postgres", tags: ["ready"])
+            .AddCheck<FileStorageHealthCheck>("file-storage", tags: ["ready"])
+            .AddCheck<BackgroundWorkersHealthCheck>("background-workers", tags: ["ready"]);
+
         return services;
     }
 

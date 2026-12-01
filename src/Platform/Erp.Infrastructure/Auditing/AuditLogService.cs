@@ -43,7 +43,10 @@ public sealed class AuditLogService(
         });
     }
 
-    public Task FlushAsync(CancellationToken cancellationToken) => database.SaveChangesAsync(cancellationToken);
+    public async Task FlushAsync(CancellationToken cancellationToken)
+        {
+            await database.SaveChangesAsync(cancellationToken);
+        }
 
     public async Task<AuditPage> ReadAsync(int offset, int limit, CancellationToken cancellationToken)
     {

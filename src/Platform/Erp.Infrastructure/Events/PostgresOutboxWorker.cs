@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.Json;
+using System.Threading;
 using Erp.Abstractions.Events;
 using Erp.Infrastructure.Persistence;
 using Erp.Infrastructure.Security;
@@ -13,6 +14,7 @@ using Microsoft.Extensions.Options;
 namespace Erp.Infrastructure.Events;
 
 public sealed class PostgresOutboxWorker(
+    IDbContextFactory<PlatformDbContext> dbContextFactory,
     IServiceScopeFactory scopeFactory,
     IIntegrationEventRegistry registry,
     IOptions<OutboxOptions> options,
@@ -20,6 +22,20 @@ public sealed class PostgresOutboxWorker(
     ILogger<PostgresOutboxWorker> logger) : BackgroundService
 {
     private readonly OutboxOptions _options = options.Value;
+    private long _lastSuccessfulExecutionTicks = DateTimeOffset.MinValue.Ticks;
+    private volatile bool _isRunning;
+
+    public bool IsEnabled() => _options.Enabled;
+
+    public bool IsStuck()
+    {
+        if (!_options.Enabled) return false;
+        var lastTicks = Interlocked.Read(ref _lastSuccessfulExecutionTicks);
+        if (!_isRunning && lastTicks == DateTimeOffset.MinValue.Ticks) return false; // Never started
+        var lastExecution = new DateTimeOffset(lastTicks, TimeSpan.Zero);
+        var staleThreshold = TimeSpan.FromSeconds(Math.Clamp(_options.PollIntervalSeconds * 5, 30, 300));
+        return timeProvider.GetUtcNow() - lastExecution > staleThreshold;
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -37,72 +53,83 @@ public sealed class PostgresOutboxWorker(
 
     internal async Task<bool> PublishNextAsync(CancellationToken cancellationToken)
     {
-        OutboxMessage? message;
-        await using (var claimScope = scopeFactory.CreateAsyncScope())
+        var batchSize = Math.Clamp(_options.BatchSize, 1, 100);
+        List<OutboxMessage> claimed;
+        await using (var database = await dbContextFactory.CreateDbContextAsync(cancellationToken))
         {
-            var databaseOptions = claimScope.ServiceProvider.GetRequiredService<DbContextOptions<PlatformDbContext>>();
-            await using var database = new PlatformDbContext(databaseOptions);
             var now = timeProvider.GetUtcNow();
             var lockedUntil = now.AddSeconds(Math.Clamp(_options.LeaseSeconds, 10, 3600));
             var leaseId = Guid.NewGuid();
-            var claimed = await database.OutboxMessages.FromSqlInterpolated($$"""
+            claimed = await database.OutboxMessages.FromSqlInterpolated($$"""
                 UPDATE platform.outbox_messages
                 SET "RetryCount" = "RetryCount" + 1, "LockedUntilUtc" = {{lockedUntil}}, "LeaseId" = {{leaseId}}
-                WHERE "Id" = (
+                WHERE "Id" IN (
                     SELECT "Id" FROM platform.outbox_messages
                     WHERE "ProcessedAtUtc" IS NULL AND "DeadLetteredAtUtc" IS NULL
                       AND "NextAttemptAtUtc" <= {{now}}
                       AND ("LockedUntilUtc" IS NULL OR "LockedUntilUtc" < {{now}})
                     ORDER BY "OccurredAtUtc", "Id"
                     FOR UPDATE SKIP LOCKED
-                    LIMIT 1)
+                    LIMIT {{batchSize}})
                 RETURNING *
                 """).IgnoreQueryFilters().AsNoTracking().ToListAsync(cancellationToken);
-            message = claimed.SingleOrDefault();
         }
-        if (message is null) return false;
+        if (claimed.Count == 0)
+        {
+            Interlocked.Exchange(ref _lastSuccessfulExecutionTicks, timeProvider.GetUtcNow().Ticks);
+            return false;
+        }
 
-        using var logScope = logger.BeginScope(new Dictionary<string, object>
+        foreach (var message in claimed)
         {
-            ["OutboxMessageId"] = message.Id,
-            ["EventType"] = message.EventType,
-            ["TenantId"] = message.TenantId,
-            ["CompanyId"] = message.CompanyId,
-            ["CorrelationId"] = message.CorrelationId
-        });
-        try
-        {
-            var definition = registry.Events.SingleOrDefault(x => string.Equals(x.EventType, message.EventType, StringComparison.Ordinal))
-                ?? throw new InvalidOperationException($"No integration event is registered for '{message.EventType}'.");
-            await using var executionScope = scopeFactory.CreateAsyncScope();
-            executionScope.ServiceProvider.GetRequiredService<ExecutionOrganizationContext>()
-                .Set(new TenantId(message.TenantId), new CompanyId(message.CompanyId));
-            var payload = JsonSerializer.Deserialize(message.PayloadJson, definition.PayloadType)
-                ?? throw new InvalidDataException("The outbox payload is null.");
-            var consumerType = typeof(IIntegrationEventConsumer<>).MakeGenericType(definition.PayloadType);
-            var consumers = executionScope.ServiceProvider.GetServices(consumerType).ToArray();
-            var context = new IntegrationEventContext(
-                message.Id, new TenantId(message.TenantId), new CompanyId(message.CompanyId),
-                message.RetryCount, message.CorrelationId);
-            var method = consumerType.GetMethod(nameof(IIntegrationEventConsumer<IIntegrationEvent>.HandleAsync))!;
-            foreach (var consumer in consumers)
+            _isRunning = true;
+            using var logScope = logger.BeginScope(new Dictionary<string, object>
             {
-                var task = method.Invoke(consumer, [payload, context, cancellationToken]) as Task
-                    ?? throw new InvalidOperationException("The integration event consumer did not return a task.");
-                await task;
+                ["OutboxMessageId"] = message.Id,
+                ["EventType"] = message.EventType,
+                ["TenantId"] = message.TenantId,
+                ["CompanyId"] = message.CompanyId,
+                ["CorrelationId"] = message.CorrelationId
+            });
+            try
+            {
+                var definition = registry.Events.SingleOrDefault(x => string.Equals(x.EventType, message.EventType, StringComparison.Ordinal))
+                    ?? throw new InvalidOperationException($"No integration event is registered for '{message.EventType}'.");
+                await using var executionScope = scopeFactory.CreateAsyncScope();
+                executionScope.ServiceProvider.GetRequiredService<ExecutionOrganizationContext>()
+                    .Set(new TenantId(message.TenantId), new CompanyId(message.CompanyId));
+                var payload = JsonSerializer.Deserialize(message.PayloadJson, definition.PayloadType)
+                    ?? throw new InvalidDataException("The outbox payload is null.");
+                var consumerType = typeof(IIntegrationEventConsumer<>).MakeGenericType(definition.PayloadType);
+                var consumers = executionScope.ServiceProvider.GetServices(consumerType).ToArray();
+                var context = new IntegrationEventContext(
+                    message.Id, new TenantId(message.TenantId), new CompanyId(message.CompanyId),
+                    message.RetryCount, message.CorrelationId);
+                var method = consumerType.GetMethod(nameof(IIntegrationEventConsumer<IIntegrationEvent>.HandleAsync))!;
+                foreach (var consumer in consumers)
+                {
+                    var task = method.Invoke(consumer, [payload, context, cancellationToken]) as Task
+                        ?? throw new InvalidOperationException("The integration event consumer did not return a task.");
+                    await task;
+                }
+                if (await UpdateResultAsync(message, true, null, cancellationToken))
+                    OutboxLog.Published(logger, message.EventType, message.Id, consumers.Length);
+                else
+                    OutboxLog.LeaseLost(logger, message.EventType, message.Id, message.RetryCount);
             }
-            if (await UpdateResultAsync(message, true, null, cancellationToken))
-                OutboxLog.Published(logger, message.EventType, message.Id, consumers.Length);
-            else
-                OutboxLog.LeaseLost(logger, message.EventType, message.Id, message.RetryCount);
-        }
-        catch (TargetInvocationException exception) when (exception.InnerException is not null)
-        {
-            await FailAsync(message, exception.InnerException, cancellationToken);
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            await FailAsync(message, exception, cancellationToken);
+            catch (TargetInvocationException exception) when (exception.InnerException is not null)
+            {
+                await FailAsync(message, exception.InnerException, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                await FailAsync(message, exception, cancellationToken);
+            }
+            finally
+            {
+                _isRunning = false;
+                Interlocked.Exchange(ref _lastSuccessfulExecutionTicks, timeProvider.GetUtcNow().Ticks);
+            }
         }
         return true;
     }
@@ -118,9 +145,7 @@ public sealed class PostgresOutboxWorker(
     private async Task<bool> UpdateResultAsync(OutboxMessage message, bool succeeded, Exception? exception, CancellationToken cancellationToken)
     {
         if (message.LeaseId is null) return false;
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var databaseOptions = scope.ServiceProvider.GetRequiredService<DbContextOptions<PlatformDbContext>>();
-        await using var database = new PlatformDbContext(databaseOptions);
+        await using var database = await dbContextFactory.CreateDbContextAsync(cancellationToken);
         var now = timeProvider.GetUtcNow();
         var deadLetter = !succeeded && message.RetryCount >= Math.Clamp(_options.MaxAttempts, 1, 100);
         var error = exception?.GetType().Name;

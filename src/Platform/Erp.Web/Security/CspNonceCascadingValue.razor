@@ -1,0 +1,11 @@
+@using Erp.Web.Security
+@inject CspNonceProvider CspNonceProvider
+
+<CascadingValue Value="CspNonceProvider.GetNonce()" IsFixed="true">
+    @ChildContent
+</CascadingValue>
+
+@code {
+    [Parameter]
+    public required RenderFragment ChildContent { get; set; }
+}

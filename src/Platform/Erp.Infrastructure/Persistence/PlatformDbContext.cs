@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Design;
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Persistence;
 using System.Data.Common;
@@ -293,5 +294,15 @@ public sealed class PlatformDbContext(
         {
             throw new InvalidOperationException("Cross-tenant writes are not permitted.");
         }
+    }
+}
+
+public sealed class PlatformDesignTimeFactory : IDesignTimeDbContextFactory<PlatformDbContext>
+{
+    public PlatformDbContext CreateDbContext(string[] args)
+    {
+        var optionsBuilder = new DbContextOptionsBuilder<PlatformDbContext>()
+            .UseNpgsql("Host=localhost;Database=erp_design;Username=erp;Password=design_only");
+        return new PlatformDbContext(optionsBuilder.Options);
     }
 }

@@ -37,8 +37,9 @@ public sealed class QueueOperationsService(
     {
         var companyId = RequireCompany();
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<PlatformDbContext>();
         var now = clock.UtcNow;
-        var affected = await database.OutboxMessages
+        var affected = await txDb.OutboxMessages
             .Where(value => value.Id == id && value.CompanyId == companyId && value.DeadLetteredAtUtc != null)
             .ExecuteUpdateAsync(update => update
                 .SetProperty(value => value.DeadLetteredAtUtc, (DateTimeOffset?)null)
@@ -63,8 +64,9 @@ public sealed class QueueOperationsService(
     {
         var companyId = RequireCompany();
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<PlatformDbContext>();
         var now = clock.UtcNow;
-        var affected = await database.BackgroundJobs
+        var affected = await txDb.BackgroundJobs
             .Where(value => value.Id == id && value.CompanyId == companyId && value.State == "dead_letter")
             .ExecuteUpdateAsync(update => update
                 .SetProperty(value => value.State, "queued")

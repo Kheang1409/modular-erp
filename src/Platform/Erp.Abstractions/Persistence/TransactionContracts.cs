@@ -31,4 +31,6 @@ public interface IBusinessTransactionCoordinator
 public interface IBusinessTransaction : IAsyncDisposable
 {
     Task CommitAsync(CancellationToken cancellationToken);
+    /// <summary>Gets the DbContext instance enlisted in this transaction for the participant type.</summary>
+    TContext GetEnlistedContext<TContext>() where TContext : class, ITransactionParticipant;
 }

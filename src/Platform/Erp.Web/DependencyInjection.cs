@@ -1,3 +1,4 @@
+using Erp.Web.Security;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
@@ -11,6 +12,7 @@ public static class DependencyInjection
     {
         services.AddRazorComponents().AddInteractiveServerComponents();
         services.AddHttpContextAccessor();
+        services.AddScoped<CspNonceProvider>();
         services.AddScoped(serviceProvider =>
         {
             var navigation = serviceProvider.GetRequiredService<NavigationManager>();

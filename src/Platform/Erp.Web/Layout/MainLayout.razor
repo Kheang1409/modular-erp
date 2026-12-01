@@ -1,10 +1,13 @@
+@using Erp.Web.Security
 @inherits LayoutComponentBase
 @inject INavigationRegistry Navigation
 @inject NavigationManager NavigationManager
 @inject AuthenticationStateProvider AuthenticationStateProvider
 @inject IServiceScopeFactory ScopeFactory
+@inject CspNonceProvider CspNonce
 
 <a class="skip-link" href="#main-content">Skip to main content</a>
+<CspNonceCascadingValue>
 <div class="shell @(_menuOpen ? "menu-open" : null)" data-interactive="@_interactive.ToString().ToLowerInvariant()" @onkeydown="HandleNavigationKey">
     <aside id="primary-sidebar" aria-label="Application navigation" tabindex="-1" @ref="_sidebar">
         <a class="brand" href="/">
@@ -177,3 +180,4 @@
         }
     }
 }
+</CspNonceCascadingValue>
