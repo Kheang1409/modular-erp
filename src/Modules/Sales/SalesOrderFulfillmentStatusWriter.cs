@@ -19,7 +19,8 @@ public sealed class SalesOrderFulfillmentStatusWriter(
         CancellationToken cancellationToken)
     {
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var order = await database.SalesOrders.SingleOrDefaultAsync(
+        var txDb = transaction.GetEnlistedContext<SalesDbContext>();
+        var order = await txDb.SalesOrders.SingleOrDefaultAsync(
             item => item.Id == salesOrderId, cancellationToken)
             ?? throw new KeyNotFoundException($"Sales order '{salesOrderId}' was not found.");
 
@@ -41,7 +42,7 @@ public sealed class SalesOrderFulfillmentStatusWriter(
             order.UpdatedAtUtc = clock.UtcNow;
             order.UpdatedBy = null;
             order.ConcurrencyStamp = Guid.NewGuid().ToString("N");
-            await database.SaveChangesAsync(cancellationToken);
+            await txDb.SaveChangesAsync(cancellationToken);
             audit.Append(new(
                 "sales.order.fulfillment_updated",
                 "SalesOrder",

@@ -16,9 +16,19 @@ public sealed class SalesModule : IErpModule
     public Assembly ComponentAssembly => typeof(SalesModule).Assembly;
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration)
     {
-        services.AddDbContext<SalesDbContext>((provider, options) => options.UseNpgsql(
-            provider.GetRequiredService<IRelationalDatabaseSession>().Connection,
-            postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "sales")));
+        var connectionString = configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+        services.AddDbContextPool<SalesDbContext>((provider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "sales"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        services.AddPooledDbContextFactory<SalesDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "sales"));
+            options.EnableSensitiveDataLogging(false);
+        });
         services.AddScoped<IQuotationService, QuotationService>(); services.AddScoped<IQuotationDirectory, QuotationDirectory>();
         services.AddScoped<ISalesOrderService, SalesOrderService>(); services.AddScoped<ISalesOrderDirectory, SalesOrderDirectory>();
         services.AddScoped<ISalesOrderFulfillmentStatusWriter, SalesOrderFulfillmentStatusWriter>();
