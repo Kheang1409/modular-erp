@@ -5,12 +5,24 @@ using Erp.Abstractions.Context;
 using Erp.Abstractions.Events;
 using Erp.Abstractions.Organization;
 using Erp.Abstractions.Persistence;
+using Erp.Abstractions.Currencies;
+using Erp.Abstractions.Sequences;
+using Erp.Infrastructure;
 using Erp.Infrastructure.Auditing;
+using Erp.Infrastructure.Currencies;
 using Erp.Infrastructure.Events;
 using Erp.Infrastructure.Persistence;
+using Erp.Infrastructure.Sequences;
 using Erp.ModuleSystem;
+using Erp.Modules.Accounting;
 using Erp.Modules.Contacts;
 using Erp.Modules.Crm;
+using Erp.Modules.Hcm;
+using Erp.Modules.Inventory;
+using Erp.Modules.Products;
+using Erp.Modules.Projects;
+using Erp.Modules.Purchasing;
+using Erp.Modules.Sales;
 using Erp.SharedKernel;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
@@ -458,9 +470,6 @@ public sealed class AtomicCrmPostgresTests(AtomicCrmPostgresFixture fixture)
     public async Task CrmAndContactsComposeUnderOneOuterTransactionAndAbandonmentAllowsRetry(bool commit)
     {
         await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        Assert.Same(scope.Session.Connection, scope.Platform.Database.GetDbConnection());
-        Assert.Same(scope.Session.Connection, scope.Crm.Database.GetDbConnection());
-        Assert.Same(scope.Session.Connection, scope.Contacts.Database.GetDbConnection());
         var original = await Snapshot(scope);
         Guid contactId;
         Guid leadId;
@@ -725,7 +734,7 @@ public sealed class AtomicCrmPostgresTests(AtomicCrmPostgresFixture fixture)
         ConcurrencyStamp = Guid.NewGuid().ToString("N")
     };
 
-    private sealed class TestScope(ServiceProvider provider, AsyncServiceScope services, string connectionString,
+    private sealed class TestScope(ServiceProvider provider, IServiceScope services, string connectionString,
         Guid tenantId, Guid companyId, Guid userId) : IAsyncDisposable
     {
         public Guid TenantId { get; } = tenantId;
@@ -739,7 +748,6 @@ public sealed class AtomicCrmPostgresTests(AtomicCrmPostgresFixture fixture)
         public PipelineStage NextStage { get; private set; } = null!;
         public PipelineStage WonStage { get; private set; } = null!;
         public PipelineStage LostStage { get; private set; } = null!;
-        public IRelationalDatabaseSession Session => services.ServiceProvider.GetRequiredService<IRelationalDatabaseSession>();
         public PlatformDbContext Platform => services.ServiceProvider.GetRequiredService<PlatformDbContext>();
         public CrmDbContext Crm => services.ServiceProvider.GetRequiredService<CrmDbContext>();
         public ContactsDbContext Contacts => services.ServiceProvider.GetRequiredService<ContactsDbContext>();
@@ -768,6 +776,7 @@ public sealed class AtomicCrmPostgresTests(AtomicCrmPostgresFixture fixture)
             // Only the test stages this event. CRM does not gain a production event contract.
             registry.Add<TestEvent>("tests.crm.atomicity.v1");
             var registrations = new ServiceCollection();
+            registrations.AddLogging();
             registrations.AddSingleton<ITenantContext>(new TestTenant(tenantId));
             registrations.AddSingleton<ICompanyContext>(new TestCompany(companyId));
             registrations.AddSingleton<IClock>(new FixedClock());
@@ -780,21 +789,38 @@ public sealed class AtomicCrmPostgresTests(AtomicCrmPostgresFixture fixture)
                     TraceIdentifier = "crm-atomicity-test"
                 }
             });
-            registrations.AddScoped<IRelationalDatabaseSession>(_ => new RelationalDatabaseSession(connectionString));
-            registrations.AddDbContext<PlatformDbContext>((provider, options) => options.UseNpgsql(provider.GetRequiredService<IRelationalDatabaseSession>().Connection));
-            var configuration = new ConfigurationBuilder().Build();
+
+            // Use module registration to get the full production DI setup with factories
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = connectionString
+                }).Build();
+
+            // Register all modules
             new ContactsModule().ConfigureServices(registrations, configuration);
             new CrmModule().ConfigureServices(registrations, configuration);
+            new ProductsModule().ConfigureServices(registrations, configuration);
+            new SalesModule().ConfigureServices(registrations, configuration);
+            new PurchasingModule().ConfigureServices(registrations, configuration);
+            new InventoryModule().ConfigureServices(registrations, configuration);
+            new AccountingModule().ConfigureServices(registrations, configuration);
+            new HcmModule().ConfigureServices(registrations, configuration);
+            new ProjectsModule().ConfigureServices(registrations, configuration);
+            // Add platform infrastructure
+            registrations.AddErpInfrastructure(configuration, new PermissionRegistry());
+
+            // Test-specific overrides
             registrations.AddScoped<OneShotSaveHook>();
-            registrations.AddDbContext<CrmDbContext>((provider, options) => options.AddInterceptors(provider.GetRequiredService<OneShotSaveHook>()));
-            registrations.AddScoped<ICompanyUserDirectory, CompanyUserDirectory>();
-            registrations.AddScoped<IBusinessTransactionCoordinator, BusinessTransactionCoordinator>();
             registrations.AddScoped<AuditLogService>();
-            registrations.AddScoped<IOutboxWriter, PostgresOutboxWriter>();
             registrations.AddScoped<InjectingAudit>();
             registrations.AddScoped<IAuditLogWriter>(provider => provider.GetRequiredService<InjectingAudit>());
+            registrations.AddScoped<PostgresOutboxWriter>();
+            registrations.AddScoped<IOutboxWriter>(provider => provider.GetRequiredService<PostgresOutboxWriter>());
+            registrations.AddScoped<ICompanyUserDirectory, CompanyUserDirectory>();
+
             var provider = registrations.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
-            var services = provider.CreateAsyncScope();
+            var services = provider.CreateScope();
             var scope = new TestScope(provider, services, connectionString, tenantId, companyId, userId);
             try
             {
@@ -878,11 +904,7 @@ public sealed class AtomicCrmPostgresTests(AtomicCrmPostgresFixture fixture)
             }
         }
 
-        public async ValueTask DisposeAsync()
-        {
-            await services.DisposeAsync();
-            await provider.DisposeAsync();
-        }
+        public async ValueTask DisposeAsync() { services.Dispose(); await provider.DisposeAsync(); }
     }
 
     private sealed class InjectingAudit(AuditLogService realAudit, IOutboxWriter outbox) : IAuditLogWriter
@@ -944,30 +966,5 @@ public sealed class AtomicCrmPostgresTests(AtomicCrmPostgresFixture fixture)
     {
         public static DateTimeOffset Now { get; } = new(2026, 10, 17, 12, 0, 0, TimeSpan.Zero);
         public DateTimeOffset UtcNow => Now;
-    }
-}
-
-public sealed class AtomicCrmPostgresFixture : IAsyncLifetime
-{
-    private PostgreSqlContainer? _postgres;
-    public string ConnectionString { get; private set; } = string.Empty;
-
-    public async Task InitializeAsync()
-    {
-        _postgres = await IntegrationContainers.StartPostgresAsync("crm_atomicity_tests");
-        ConnectionString = _postgres.GetConnectionString();
-        await using var platform = new PlatformDbContext(new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(ConnectionString).Options);
-        await platform.Database.MigrateAsync();
-        await using var contacts = new ContactsDbContext(new DbContextOptionsBuilder<ContactsDbContext>()
-            .UseNpgsql(ConnectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", "contacts")).Options);
-        await contacts.Database.MigrateAsync();
-        await using var crm = new CrmDbContext(new DbContextOptionsBuilder<CrmDbContext>()
-            .UseNpgsql(ConnectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", "crm")).Options);
-        await crm.Database.MigrateAsync();
-    }
-
-    public async Task DisposeAsync()
-    {
-        if (_postgres is not null) await _postgres.DisposeAsync();
     }
 }

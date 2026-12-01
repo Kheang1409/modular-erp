@@ -55,8 +55,15 @@ public sealed class PayrollJournalPosterTests
         public JournalEntryRequest? LastCreateRequest { get; private set; }
         public Guid? ReversedEntryId { get; private set; }
         public ReverseJournalEntryRequest? ReversalRequest { get; private set; }
-        public Task<IReadOnlyList<JournalEntryDto>> ListAsync(CancellationToken token) => throw new NotImplementedException();
+
+        public Task<JournalEntryPage> ListAsync(int page = 1, int pageSize = 25, CancellationToken cancellationToken = default)
+            => Task.FromResult(new JournalEntryPage([], 0, page, pageSize));
+
+        public Task<JournalEntryPage> SearchAsync(JournalEntryQuery query, CancellationToken cancellationToken)
+            => Task.FromResult(new JournalEntryPage([], 0, query.Page, query.PageSize));
+
         public Task<JournalEntryDto> GetAsync(Guid id, CancellationToken token) => throw new NotImplementedException();
+
         public Task<JournalEntryDto> ReverseAsync(Guid id, ReverseJournalEntryRequest request, CancellationToken token)
         {
             ReversedEntryId = id;

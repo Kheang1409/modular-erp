@@ -3,13 +3,17 @@ using Erp.Abstractions.Auditing;
 using Erp.Abstractions.Events;
 using Erp.Abstractions.Sequences;
 using Erp.Infrastructure.Persistence;
+using Erp.Infrastructure.Security;
 using Erp.Modules.Inventory;
+using Erp.Modules.Inventory.Contracts;
 using Erp.Modules.Products.Contracts;
 using Erp.Modules.Purchasing.Contracts;
 using Erp.Modules.Sales.Contracts;
 using Erp.SharedKernel;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 namespace Erp.IntegrationTests;
 
 public sealed class InventoryPostgresTests : IAsyncLifetime
@@ -181,9 +185,18 @@ public sealed class InventoryPostgresTests : IAsyncLifetime
         var platform = new PlatformDbContext(new DbContextOptionsBuilder<PlatformDbContext>()
             .UseNpgsql(db.Database.GetDbConnection()).Options, new T(tenant));
         _platformContexts.Add(platform);
+        // Need service provider for BusinessTransactionCoordinator
+        var services = new ServiceCollection();
+        services.AddSingleton(new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(db.Database.GetDbConnection()).Options);
+        services.AddSingleton<IDbContextFactory<PlatformDbContext>>(new TestDbContextFactory(
+            new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(db.Database.GetDbConnection()).Options));
+        services.AddScoped<ExecutionOrganizationContext>();
+        services.AddHttpContextAccessor();
+        var provider = services.BuildServiceProvider();
+        var coordinator = new BusinessTransactionCoordinator(provider.GetRequiredService<IDbContextFactory<PlatformDbContext>>(), provider);
         return new(db, new T(tenant), new C(company), new Products(product, additionalProduct), new Sales(order, product),
             new Purchasing(purchaseOrder, product), new Sequences(), new Clock(), audit ?? new Audit(), outbox ?? new Outbox(),
-            new HttpContextAccessor(), new BusinessTransactionCoordinator(platform));
+            new HttpContextAccessor(), coordinator, NullLogger<InventoryService>.Instance);
     }
     private static string Stamp() => Guid.NewGuid().ToString("N");
     private sealed class T(Guid id) : ITenantContext { public TenantId? TenantId { get; } = new(id); }
@@ -195,4 +208,9 @@ public sealed class InventoryPostgresTests : IAsyncLifetime
     private sealed class Sequences : ISequenceService { public Task<string> NextAsync(SequenceRequest request, CancellationToken t) => Task.FromResult($"MOVE-{Guid.NewGuid():N}"); }
     private sealed class Audit : IAuditLogWriter { public System.Collections.Concurrent.ConcurrentBag<AuditWriteEntry> Entries { get; } = []; public void Append(AuditWriteEntry entry) => Entries.Add(entry); public Task FlushAsync(CancellationToken t) => Task.CompletedTask; }
     private sealed class Outbox : IOutboxWriter { public System.Collections.Concurrent.ConcurrentBag<IIntegrationEvent> Events { get; } = []; public void Add<TEvent>(TEvent integrationEvent) where TEvent : IIntegrationEvent => Events.Add(integrationEvent); }
+
+    private sealed class TestDbContextFactory(DbContextOptions<PlatformDbContext> options) : IDbContextFactory<PlatformDbContext>
+    {
+        public PlatformDbContext CreateDbContext() => new PlatformDbContext(options);
+    }
 }

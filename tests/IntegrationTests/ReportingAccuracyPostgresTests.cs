@@ -270,6 +270,10 @@ public sealed class ReportingAccuracyPostgresFixture : IAsyncLifetime
     {
         _postgres = await IntegrationContainers.StartPostgresAsync("reporting_accuracy_tests");
         ConnectionString = _postgres.GetConnectionString();
+
+        // Ensure pg_trgm extension is created before migrations that require trigram indexes
+        await IntegrationContainers.EnsurePgTrgmAsync(_postgres);
+
         await using var accounting = new AccountingDbContext(new DbContextOptionsBuilder<AccountingDbContext>().UseNpgsql(ConnectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", "accounting")).Options);
         await accounting.Database.MigrateAsync();
         await using var inventory = new InventoryDbContext(new DbContextOptionsBuilder<InventoryDbContext>().UseNpgsql(ConnectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", "inventory")).Options);

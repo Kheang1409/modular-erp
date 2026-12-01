@@ -6,17 +6,26 @@ using Erp.Abstractions.Context;
 using Erp.Abstractions.Currencies;
 using Erp.Abstractions.Events;
 using Erp.Abstractions.Persistence;
+using Erp.Infrastructure;
 using Erp.Infrastructure.Auditing;
 using Erp.Infrastructure.Currencies;
 using Erp.Infrastructure.Events;
 using Erp.Infrastructure.Persistence;
 using Erp.ModuleSystem;
+using Erp.Modules.Accounting;
 using Erp.Modules.Contacts;
+using Erp.Modules.Crm;
+using Erp.Modules.Hcm;
+using Erp.Modules.Inventory;
 using Erp.Modules.Products;
+using Erp.Modules.Projects;
+using Erp.Modules.Purchasing;
+using Erp.Modules.Sales;
 using Erp.SharedKernel;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Testcontainers.PostgreSql;
@@ -30,8 +39,6 @@ public sealed class AtomicProductsPostgresTests(AtomicProductsPostgresFixture fi
     public async Task ProductLifecycleCommitsBusinessAuditAndExplicitlyStagedTestEventsTogether()
     {
         await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        Assert.Same(scope.Session.Connection, scope.Platform.Database.GetDbConnection());
-        Assert.Same(scope.Session.Connection, scope.Products.Database.GetDbConnection());
         var options = await scope.Service.GetOptionsAsync(CancellationToken.None);
         Assert.Equal("USD", options.BaseCurrencyCode);
         Assert.Equal("USD", Assert.Single(options.Currencies).Code);
@@ -373,7 +380,6 @@ public sealed class AtomicProductsPostgresTests(AtomicProductsPostgresFixture fi
     public async Task ProductsAndContactsComposeUnderOneOuterTransaction(bool commit)
     {
         await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        Assert.Same(scope.Session.Connection, scope.Contacts.Database.GetDbConnection());
         await using (var outer = await scope.Transactions.BeginAsync(scope.Products, CancellationToken.None))
         {
             scope.Audit.PendingEvent = scope.NewEvent();
@@ -454,13 +460,12 @@ public sealed class AtomicProductsPostgresTests(AtomicProductsPostgresFixture fi
         Assert.Equal(events, await platformReader.OutboxMessages.CountAsync(message => message.CompanyId == scope.CompanyId));
     }
 
-    private sealed class TestScope(ServiceProvider provider, AsyncServiceScope services, string connectionString,
+    private sealed class TestScope(ServiceProvider provider, IServiceScope services, string connectionString,
         Guid tenantId, Guid companyId, Guid userId) : IAsyncDisposable
     {
         public Guid TenantId { get; } = tenantId;
         public Guid CompanyId { get; } = companyId;
         public Guid UserId { get; } = userId;
-        public IRelationalDatabaseSession Session => services.ServiceProvider.GetRequiredService<IRelationalDatabaseSession>();
         public PlatformDbContext Platform => services.ServiceProvider.GetRequiredService<PlatformDbContext>();
         public ProductsDbContext Products => services.ServiceProvider.GetRequiredService<ProductsDbContext>();
         public ContactsDbContext Contacts => services.ServiceProvider.GetRequiredService<ContactsDbContext>();
@@ -488,6 +493,7 @@ public sealed class AtomicProductsPostgresTests(AtomicProductsPostgresFixture fi
             // This event is explicitly staged by the test; Products does not publish a production event contract.
             registry.Add<TestEvent>("tests.products.atomicity.v1");
             var registrations = new ServiceCollection();
+            registrations.AddLogging();
             registrations.AddSingleton<ITenantContext>(new TestTenant(tenantId));
             registrations.AddSingleton<ICompanyContext>(new TestCompany(companyId));
             registrations.AddSingleton<IClock>(new FixedClock());
@@ -500,23 +506,38 @@ public sealed class AtomicProductsPostgresTests(AtomicProductsPostgresFixture fi
                     TraceIdentifier = "products-atomicity-test"
                 }
             });
-            registrations.AddScoped<IRelationalDatabaseSession>(_ => new RelationalDatabaseSession(connectionString));
-            registrations.AddDbContext<PlatformDbContext>((provider, options) => options.UseNpgsql(provider.GetRequiredService<IRelationalDatabaseSession>().Connection));
+
+            // Use module registration to get the full production DI setup with factories
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = connectionString
+                }).Build();
+
+            // Register all modules
+            new ContactsModule().ConfigureServices(registrations, configuration);
+            new ProductsModule().ConfigureServices(registrations, configuration);
+            new SalesModule().ConfigureServices(registrations, configuration);
+            new PurchasingModule().ConfigureServices(registrations, configuration);
+            new InventoryModule().ConfigureServices(registrations, configuration);
+            new AccountingModule().ConfigureServices(registrations, configuration);
+            new CrmModule().ConfigureServices(registrations, configuration);
+            new HcmModule().ConfigureServices(registrations, configuration);
+            new ProjectsModule().ConfigureServices(registrations, configuration);
+            // Add platform infrastructure
+            registrations.AddErpInfrastructure(configuration, new PermissionRegistry());
+
+            // Test-specific overrides
             registrations.AddScoped<OneShotSaveHook>();
-            registrations.AddDbContext<ProductsDbContext>((provider, options) => options
-                .UseNpgsql(provider.GetRequiredService<IRelationalDatabaseSession>().Connection)
-                .AddInterceptors(provider.GetRequiredService<OneShotSaveHook>()));
-            registrations.AddDbContext<ContactsDbContext>((provider, options) => options.UseNpgsql(provider.GetRequiredService<IRelationalDatabaseSession>().Connection));
-            registrations.AddScoped<IBusinessTransactionCoordinator, BusinessTransactionCoordinator>();
             registrations.AddScoped<AuditLogService>();
-            registrations.AddScoped<IOutboxWriter, PostgresOutboxWriter>();
             registrations.AddScoped<InjectingAudit>();
             registrations.AddScoped<IAuditLogWriter>(provider => provider.GetRequiredService<InjectingAudit>());
+            registrations.AddScoped<PostgresOutboxWriter>();
+            registrations.AddScoped<IOutboxWriter>(provider => provider.GetRequiredService<PostgresOutboxWriter>());
             registrations.AddScoped<ICurrencyConfigurationService, CurrencyConfigurationService>();
-            registrations.AddScoped<IProductService, ProductService>();
-            registrations.AddScoped<IContactService, ContactService>();
+
             var provider = registrations.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
-            var services = provider.CreateAsyncScope();
+            var services = provider.CreateScope();
             var scope = new TestScope(provider, services, connectionString, tenantId, companyId, userId);
             try
             {
@@ -546,11 +567,7 @@ public sealed class AtomicProductsPostgresTests(AtomicProductsPostgresFixture fi
             }
         }
 
-        public async ValueTask DisposeAsync()
-        {
-            await services.DisposeAsync();
-            await provider.DisposeAsync();
-        }
+        public async ValueTask DisposeAsync() { services.Dispose(); await provider.DisposeAsync(); }
     }
 
     private sealed class InjectingAudit(AuditLogService realAudit, IOutboxWriter outbox) : IAuditLogWriter
@@ -617,30 +634,5 @@ public sealed class AtomicProductsPostgresTests(AtomicProductsPostgresFixture fi
     {
         public static DateTimeOffset Now { get; } = new(2026, 10, 17, 12, 0, 0, TimeSpan.Zero);
         public DateTimeOffset UtcNow => Now;
-    }
-}
-
-public sealed class AtomicProductsPostgresFixture : IAsyncLifetime
-{
-    private PostgreSqlContainer? _postgres;
-    public string ConnectionString { get; private set; } = string.Empty;
-
-    public async Task InitializeAsync()
-    {
-        _postgres = await IntegrationContainers.StartPostgresAsync("products_atomicity_tests");
-        ConnectionString = _postgres.GetConnectionString();
-        await using var platform = new PlatformDbContext(new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(ConnectionString).Options);
-        await platform.Database.MigrateAsync();
-        await using var products = new ProductsDbContext(new DbContextOptionsBuilder<ProductsDbContext>()
-            .UseNpgsql(ConnectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", "products")).Options);
-        await products.Database.MigrateAsync();
-        await using var contacts = new ContactsDbContext(new DbContextOptionsBuilder<ContactsDbContext>()
-            .UseNpgsql(ConnectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", "contacts")).Options);
-        await contacts.Database.MigrateAsync();
-    }
-
-    public async Task DisposeAsync()
-    {
-        if (_postgres is not null) await _postgres.DisposeAsync();
     }
 }

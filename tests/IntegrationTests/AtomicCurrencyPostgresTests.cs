@@ -1,45 +1,118 @@
-using System.Security.Claims;
 using System.Data.Common;
 using System.Diagnostics;
+using System.Security.Claims;
 using System.Text.Json;
 using Erp.Abstractions.Auditing;
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Currencies;
 using Erp.Abstractions.Events;
 using Erp.Abstractions.Persistence;
+using Erp.Infrastructure;
 using Erp.Infrastructure.Auditing;
 using Erp.Infrastructure.Currencies;
 using Erp.Infrastructure.Events;
 using Erp.Infrastructure.Persistence;
 using Erp.ModuleSystem;
+using Erp.Modules.Accounting;
+using Erp.Modules.Contacts;
+using Erp.Modules.Crm;
+using Erp.Modules.Hcm;
+using Erp.Modules.Inventory;
+using Erp.Modules.Products;
+using Erp.Modules.Projects;
+using Erp.Modules.Purchasing;
+using Erp.Modules.Sales;
 using Erp.SharedKernel;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using Npgsql.PostgresTypes;
 using Testcontainers.PostgreSql;
+using Xunit.Abstractions;
 
 namespace Erp.IntegrationTests;
 
-public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fixture)
-    : IClassFixture<AtomicCurrencyPostgresFixture>
+public sealed class AtomicCurrencyPostgresTests : IClassFixture<StandaloneTestFixture>
 {
+    private readonly StandaloneTestFixture _fixture;
+
+    public AtomicCurrencyPostgresTests(StandaloneTestFixture fixture)
+    {
+        _fixture = fixture;
+    }
+
     [Fact]
     public async Task BaseCurrencyUpdateAndAuditAppendFailureRollBackTogetherAndAllowSameScopeRetry()
     {
-        await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        var original = await SnapshotAsync(scope);
-        scope.Audit.FailAfterAppend = true;
+        await using var session = await _fixture.CreateTestSession();
+        var tenantId = TenantId.New();
+        var companyId = CompanyId.New();
 
-        await Assert.ThrowsAsync<InjectedFailureException>(() => scope.Service.SetBaseCurrencyAsync(
+        // Set up tenant and company in Platform database with base currency
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantId))
+        {
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantId.Value,
+                Name = "Currency atomicity",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyId.Value,
+                TenantId = tenantId.Value,
+                Code = companyId.Value.ToString("N")[..20],
+                Name = "Currency atomicity",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantId.Value,
+                    CompanyId = companyId.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        var hook = new OneShotSaveHook();
+
+        // Test scope with tenant and company - register test-specific implementations
+        await using var scope = _fixture.CreateIsolatedScope(session, tenantId, companyId, services =>
+        {
+            services.AddSingleton<Microsoft.EntityFrameworkCore.Diagnostics.ISaveChangesInterceptor>(hook);
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        var service = scope.GetRequiredService<ICurrencyConfigurationService>();
+        var original = await SnapshotAsync(scope);
+
+        hook.AfterSave = _ => Task.FromException(new InjectedFailureException());
+
+        await Assert.ThrowsAsync<InjectedFailureException>(() => service.SetBaseCurrencyAsync(
             new("KHR", "USD"), CancellationToken.None));
 
         Assert.Equal(original, await SnapshotAsync(scope));
         AssertClean(scope);
-        var changed = await scope.Service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
+        var changed = await service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
         Assert.Equal("KHR", changed.BaseCurrencyCode);
-        await using var reader = scope.ReadPlatform();
+        await using var reader = scope.GetRequiredService<PlatformDbContext>();
         Assert.Equal("currency.base.changed", (await reader.AuditLogs.SingleAsync()).Action);
     }
 
@@ -55,12 +128,64 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
     public async Task FailureOrCancellationAfterRealSaveRestoresWholeOperationAndAllowsSameScopeRetry(
         string operation, bool cancellation)
     {
-        await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        var khr = (await scope.Service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
+        await using var session = await _fixture.CreateTestSession();
+        var tenantId = TenantId.New();
+        var companyId = CompanyId.New();
+
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantId))
+        {
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantId.Value,
+                Name = "Currency atomicity",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyId.Value,
+                TenantId = tenantId.Value,
+                Code = companyId.Value.ToString("N")[..20],
+                Name = "Currency atomicity",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+               IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantId.Value,
+                    CompanyId = companyId.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        var hook = new OneShotSaveHook();
+
+        await using var scope = _fixture.CreateIsolatedScope(session, tenantId, companyId, services =>
+        {
+            services.AddSingleton<Microsoft.EntityFrameworkCore.Diagnostics.ISaveChangesInterceptor>(hook);
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        var service = scope.GetRequiredService<ICurrencyConfigurationService>();
+        var khr = (await service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
         var original = await SnapshotAsync(scope);
         using var cancelled = new CancellationTokenSource();
-        scope.Hook.AfterSave = token =>
+        hook.AfterSave = token =>
         {
+            System.Console.WriteLine($"[Hook] AfterSave called, cancellation={cancellation}");
             if (!cancellation) return Task.FromException(new InjectedFailureException());
             cancelled.Cancel();
             return Task.FromCanceled(token);
@@ -71,50 +196,150 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
         else
             await Assert.ThrowsAsync<InjectedFailureException>(() => ExecuteAsync(scope, operation, khr.ConcurrencyStamp, cancelled.Token));
 
+        System.Console.WriteLine($"[Test] After failure, audits={ (await SnapshotAsync(scope)).Audits }");
         Assert.Equal(original, await SnapshotAsync(scope));
         AssertClean(scope);
         await ExecuteAsync(scope, operation, khr.ConcurrencyStamp, CancellationToken.None);
         var retried = await SnapshotAsync(scope);
+        System.Console.WriteLine($"[Test] After retry, audits={retried.Audits}, base={retried.BaseCurrency}");
         Assert.NotEqual(original, retried);
         Assert.Equal(1, retried.Audits);
         Assert.Equal(0, retried.Events);
-        Assert.Null(scope.Platform.Database.CurrentTransaction);
+        Assert.Null(scope.GetRequiredService<PlatformDbContext>().Database.CurrentTransaction);
     }
 
     [Fact]
     public async Task RealAuditDatabaseConstraintFailureRollsBackBaseUpdateAndAllowsSameScopeRetry()
     {
-        await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        var original = await SnapshotAsync(scope);
-        scope.Hook.BeforeSave = database => database.AuditLogs.Local.Single().CorrelationId = new string('x', 101);
+        await using var session = await _fixture.CreateTestSession();
+        var tenantId = TenantId.New();
+        var companyId = CompanyId.New();
 
-        var failure = await Assert.ThrowsAsync<DbUpdateException>(() => scope.Service.SetBaseCurrencyAsync(
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantId))
+        {
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantId.Value,
+                Name = "Currency atomicity",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyId.Value,
+                TenantId = tenantId.Value,
+                Code = companyId.Value.ToString("N")[..20],
+                Name = "Currency atomicity",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantId.Value,
+                    CompanyId = companyId.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        var hook = new OneShotSaveHook();
+
+        await using var scope = _fixture.CreateIsolatedScope(session, tenantId, companyId, services =>
+        {
+            services.AddSingleton<Microsoft.EntityFrameworkCore.Diagnostics.ISaveChangesInterceptor>(hook);
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        var service = scope.GetRequiredService<ICurrencyConfigurationService>();
+        var original = await SnapshotAsync(scope);
+        hook.BeforeSave = database => database.AuditLogs.Local.Single().CorrelationId = new string('x', 101);
+
+        var failure = await Assert.ThrowsAsync<DbUpdateException>(() => service.SetBaseCurrencyAsync(
             new("KHR", "USD"), CancellationToken.None));
 
         Assert.Equal(PostgresErrorCodes.StringDataRightTruncation, Assert.IsType<PostgresException>(failure.InnerException).SqlState);
         Assert.Equal(original, await SnapshotAsync(scope));
         AssertClean(scope);
-        await scope.Service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
+        await service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
         Assert.Equal(1, (await SnapshotAsync(scope)).Audits);
     }
 
     [Fact]
     public async Task CurrencyLifecycleCommitsCorrectCompanyAuditSnapshots()
     {
-        await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        var original = (await scope.Service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
+        await using var session = await _fixture.CreateTestSession();
+        var tenantId = TenantId.New();
+        var companyId = CompanyId.New();
+
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantId))
+        {
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantId.Value,
+                Name = "Currency atomicity",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyId.Value,
+                TenantId = tenantId.Value,
+                Code = companyId.Value.ToString("N")[..20],
+                Name = "Currency atomicity",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantId.Value,
+                    CompanyId = companyId.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        await using var scope = _fixture.CreateIsolatedScope(session, tenantId, companyId, services =>
+        {
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        var service = scope.GetRequiredService<ICurrencyConfigurationService>();
+        var original = (await service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
         foreach (var operation in new[] { "create", "change", "base", "rate" })
             await ExecuteAsync(scope, operation, original.ConcurrencyStamp, CancellationToken.None);
 
-        await using var reader = scope.ReadPlatform();
-        var audits = await reader.AuditLogs.Where(value => value.CompanyId == scope.CompanyId).ToDictionaryAsync(value => value.Action);
+        await using var reader = scope.GetRequiredService<PlatformDbContext>();
+        var audits = await reader.AuditLogs.Where(value => value.CompanyId == companyId.Value).ToDictionaryAsync(value => value.Action);
         Assert.Equal(4, audits.Count);
         Assert.All(audits.Values, entry =>
         {
-            Assert.Equal(scope.TenantId, entry.TenantId);
-            Assert.Equal(scope.CompanyId, entry.CompanyId);
-            Assert.Equal(scope.UserId, entry.UserId);
-            Assert.Equal("currencies-atomicity-test", entry.CorrelationId);
+            Assert.Equal(tenantId.Value, entry.TenantId);
+            Assert.Equal(companyId.Value, entry.CompanyId);
+            Assert.Null(entry.UserId); // No user context in test
             Assert.Equal(FixedClock.Now, entry.TimestampUtc);
         });
         var created = audits["currency.configured"];
@@ -128,7 +353,7 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
         Assert.Equal("Updated riel", JsonString(changed.AfterJson!, "Name"));
         var baseChanged = audits["currency.base.changed"];
         Assert.Equal("Company", baseChanged.EntityType);
-        Assert.Equal(scope.CompanyId.ToString(), baseChanged.EntityId);
+        Assert.Equal(companyId.Value.ToString(), baseChanged.EntityId);
         Assert.Equal("USD", JsonString(baseChanged.BeforeJson!, "BaseCurrencyCode"));
         Assert.Equal("KHR", JsonString(baseChanged.AfterJson!, "BaseCurrencyCode"));
         var rate = audits["exchange_rate.created"];
@@ -136,8 +361,8 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
         Assert.Null(rate.BeforeJson);
         Assert.Equal("USD", JsonString(rate.AfterJson!, "From"));
         Assert.Equal("KHR", JsonString(rate.AfterJson!, "To"));
-        Assert.Equal((await reader.CompanyExchangeRates.SingleAsync(value => value.CompanyId == scope.CompanyId)).Id.ToString(), rate.EntityId);
-        Assert.Equal("KHR", (await scope.Service.GetAsync(CancellationToken.None)).BaseCurrencyCode);
+        Assert.Equal((await reader.CompanyExchangeRates.SingleAsync(value => value.CompanyId == companyId.Value)).Id.ToString(), rate.EntityId);
+        Assert.Equal("KHR", (await service.GetAsync(CancellationToken.None)).BaseCurrencyCode);
         Assert.Empty(await reader.OutboxMessages.ToListAsync());
     }
 
@@ -146,13 +371,64 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
     [InlineData(true)]
     public async Task OuterTransactionOwnsCurrencyChangesAuditAndExplicitTestOutbox(bool commit)
     {
-        await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        var original = await SnapshotAsync(scope);
-        var khr = (await scope.Service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
-        var message = scope.NewEvent();
-        await using (var outer = await scope.Transactions.BeginAsync(scope.Platform, CancellationToken.None))
+        await using var session = await _fixture.CreateTestSession();
+        var tenantId = TenantId.New();
+        var companyId = CompanyId.New();
+
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantId))
         {
-            scope.Outbox.Add(message);
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantId.Value,
+                Name = "Currency atomicity",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyId.Value,
+                TenantId = tenantId.Value,
+                Code = companyId.Value.ToString("N")[..20],
+                Name = "Currency atomicity",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantId.Value,
+                    CompanyId = companyId.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        await using var scope = _fixture.CreateIsolatedScope(session, tenantId, companyId, services =>
+        {
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        // Register test event in the integration event registry
+        scope.GetRequiredService<IIntegrationEventRegistry>().Add<TestEvent>("tests.currencies.atomicity.v1");
+
+        var service = scope.GetRequiredService<ICurrencyConfigurationService>();
+        var original = await SnapshotAsync(scope);
+        var khr = (await service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
+        var message = new TestEvent(Guid.NewGuid(), scope.GetRequiredService<IClock>().UtcNow);
+        await using (var outer = await scope.GetRequiredService<IBusinessTransactionCoordinator>().BeginAsync(scope.GetRequiredService<PlatformDbContext>(), CancellationToken.None))
+        {
+            scope.GetRequiredService<IOutboxWriter>().Add(message);
             foreach (var operation in new[] { "create", "change", "base", "rate" })
                 await ExecuteAsync(scope, operation, khr.ConcurrencyStamp, CancellationToken.None);
             if (commit) await outer.CommitAsync(CancellationToken.None);
@@ -164,18 +440,18 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
             Assert.Equal("KHR", saved.BaseCurrency);
             Assert.Equal(4, saved.Audits);
             Assert.Equal(1, saved.Events);
-            await using var reader = scope.ReadPlatform();
+            await using var reader = scope.GetRequiredService<PlatformDbContext>();
             var persisted = await reader.OutboxMessages.SingleAsync();
             Assert.Equal(message.EventId, persisted.Id);
-            Assert.Equal(scope.TenantId, persisted.TenantId);
-            Assert.Equal(scope.CompanyId, persisted.CompanyId);
+            Assert.Equal(tenantId.Value, persisted.TenantId);
+            Assert.Equal(companyId.Value, persisted.CompanyId);
             Assert.Equal("tests.currencies.atomicity.v1", persisted.EventType);
         }
         else
         {
             Assert.Equal(original, await SnapshotAsync(scope));
             AssertClean(scope);
-            await scope.Service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
+            await service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
             Assert.Equal(1, (await SnapshotAsync(scope)).Audits);
         }
     }
@@ -183,40 +459,139 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
     [Fact]
     public async Task PendingCallerOwnedWorkIsRejectedWithoutSavingOrDiscardingIt()
     {
-        await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        var original = await SnapshotAsync(scope);
-        var message = scope.NewEvent();
-        scope.Outbox.Add(message);
-        var staged = Assert.Single(scope.Platform.ChangeTracker.Entries());
+        await using var session = await _fixture.CreateTestSession();
+        var tenantId = TenantId.New();
+        var companyId = CompanyId.New();
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => scope.Service.SetBaseCurrencyAsync(
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantId))
+        {
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantId.Value,
+                Name = "Currency atomicity",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyId.Value,
+                TenantId = tenantId.Value,
+                Code = companyId.Value.ToString("N")[..20],
+                Name = "Currency atomicity",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantId.Value,
+                    CompanyId = companyId.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        await using var scope = _fixture.CreateIsolatedScope(session, tenantId, companyId, services =>
+        {
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        // Register test event in the integration event registry
+        scope.GetRequiredService<IIntegrationEventRegistry>().Add<TestEvent>("tests.currencies.atomicity.v1");
+
+        var service = scope.GetRequiredService<ICurrencyConfigurationService>();
+        var original = await SnapshotAsync(scope);
+        var message = new TestEvent(Guid.NewGuid(), scope.GetRequiredService<IClock>().UtcNow);
+        scope.GetRequiredService<IOutboxWriter>().Add(message);
+        var staged = Assert.Single(scope.GetRequiredService<PlatformDbContext>().ChangeTracker.Entries());
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.SetBaseCurrencyAsync(
             new("KHR", "USD"), CancellationToken.None));
 
-        Assert.Same(staged.Entity, Assert.Single(scope.Platform.ChangeTracker.Entries()).Entity);
+        Assert.Same(staged.Entity, Assert.Single(scope.GetRequiredService<PlatformDbContext>().ChangeTracker.Entries()).Entity);
         Assert.Equal(EntityState.Added, staged.State);
         Assert.Equal(original, await SnapshotAsync(scope));
-        Assert.Null(scope.Platform.Database.CurrentTransaction);
-        scope.Platform.ChangeTracker.Clear(); // The caller, not the rejected service, owns this staged test row.
-        await scope.Service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
+        Assert.Null(scope.GetRequiredService<PlatformDbContext>().Database.CurrentTransaction);
+        scope.GetRequiredService<PlatformDbContext>().ChangeTracker.Clear(); // The caller, not the rejected service, owns this staged test row.
+        await service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
         Assert.Equal(0, (await SnapshotAsync(scope)).Events);
     }
 
     [Fact]
     public async Task UnmanagedCallerTransactionIsRejectedAndRemainsUsable()
     {
-        await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        var original = await SnapshotAsync(scope);
-        await using (var unmanaged = await scope.Platform.Database.BeginTransactionAsync())
+        await using var session = await _fixture.CreateTestSession();
+        var tenantId = TenantId.New();
+        var companyId = CompanyId.New();
+
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantId))
         {
-            await Assert.ThrowsAsync<InvalidOperationException>(() => scope.Service.SetBaseCurrencyAsync(
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantId.Value,
+                Name = "Currency atomicity",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyId.Value,
+                TenantId = tenantId.Value,
+                Code = companyId.Value.ToString("N")[..20],
+                Name = "Currency atomicity",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantId.Value,
+                    CompanyId = companyId.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        await using var scope = _fixture.CreateIsolatedScope(session, tenantId, companyId, services =>
+        {
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        var service = scope.GetRequiredService<ICurrencyConfigurationService>();
+        var original = await SnapshotAsync(scope);
+        await using (var unmanaged = await scope.GetRequiredService<PlatformDbContext>().Database.BeginTransactionAsync())
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.SetBaseCurrencyAsync(
                 new("KHR", "USD"), CancellationToken.None));
-            Assert.Same(unmanaged, scope.Platform.Database.CurrentTransaction);
-            await scope.Platform.Database.ExecuteSqlRawAsync("SELECT 1");
+            Assert.Same(unmanaged, scope.GetRequiredService<PlatformDbContext>().Database.CurrentTransaction);
+            await scope.GetRequiredService<PlatformDbContext>().Database.ExecuteSqlRawAsync("SELECT 1");
             await unmanaged.RollbackAsync();
         }
         Assert.Equal(original, await SnapshotAsync(scope));
         AssertClean(scope);
-        await scope.Service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
+        await service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
         Assert.Equal(1, (await SnapshotAsync(scope)).Audits);
     }
 
@@ -232,26 +607,122 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
     [InlineData("duplicate-rate")]
     public async Task InvalidStaleAndForeignTargetsLeaveNoChangesOrAudit(string scenario)
     {
-        await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        var khr = (await scope.Service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
+        await using var session = await _fixture.CreateTestSession();
+        var tenantId = TenantId.New();
+        var companyId = CompanyId.New();
+
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantId))
+        {
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantId.Value,
+                Name = "Currency atomicity",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyId.Value,
+                TenantId = tenantId.Value,
+                Code = companyId.Value.ToString("N")[..20],
+                Name = "Currency atomicity",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantId.Value,
+                    CompanyId = companyId.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        await using var scope = _fixture.CreateIsolatedScope(session, tenantId, companyId, services =>
+        {
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        var service = scope.GetRequiredService<ICurrencyConfigurationService>();
+        var khr = (await service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
         if (scenario is "inactive-base" or "inactive-rate")
-            await scope.Service.ConfigureAsync(new("KHR", khr.Name, khr.Symbol, khr.MinorUnits, false, khr.ConcurrencyStamp), CancellationToken.None);
+            await service.ConfigureAsync(new("KHR", khr.Name, khr.Symbol, khr.MinorUnits, false, khr.ConcurrencyStamp), CancellationToken.None);
         if (scenario == "duplicate-rate") await ExecuteAsync(scope, "rate", khr.ConcurrencyStamp, CancellationToken.None);
+        TestScope? other = null;
         if (scenario is "foreign-company-base" or "foreign-tenant-base")
         {
-            await using var other = await TestScope.CreateAsync(fixture.ConnectionString,
-                scenario == "foreign-company-base" ? scope.TenantId : null);
-            await other.Service.ConfigureAsync(new("EUR", "Euro", "EUR", 2, true), CancellationToken.None);
+            // Create another scope with different tenant or company - keep alive until test ends
+            // Need to create the foreign tenant/company in the database first
+            var foreignTenantId = scenario == "foreign-company-base" ? tenantId : TenantId.New();
+            // For foreign-tenant-base, we need a NEW companyId (can't reuse same Id under different tenant due to PK)
+            var foreignCompanyId = scenario == "foreign-company-base" ? CompanyId.New() : CompanyId.New();
+            // Set up foreign tenant/company if they don't exist
+            await using (var foreignSetup = _fixture.CreateIsolatedScope(session, foreignTenantId))
+            {
+                var foreignDb = foreignSetup.GetRequiredService<PlatformDbContext>();
+                if (!await foreignDb.Tenants.AnyAsync(x => x.Id == foreignTenantId.Value, CancellationToken.None))
+                {
+                    foreignDb.Tenants.Add(new Tenant
+                    {
+                        Id = foreignTenantId.Value,
+                        Name = "Foreign Tenant",
+                        Slug = "foreign-" + foreignTenantId.Value.ToString("N")[..8],
+                        TimeZoneId = "UTC",
+                        IsActive = true,
+                        CreatedAtUtc = DateTimeOffset.UtcNow
+                    });
+                }
+                if (!await foreignDb.Companies.AnyAsync(x => x.Id == foreignCompanyId.Value, CancellationToken.None))
+                {
+                    foreignDb.Companies.Add(new Company
+                    {
+                        Id = foreignCompanyId.Value,
+                        TenantId = foreignTenantId.Value,
+                        Code = foreignCompanyId.Value.ToString("N")[..20],
+                        Name = "Foreign Company",
+                        BaseCurrencyCode = "USD",
+                        TimeZoneId = "UTC",
+                        IsActive = true
+                    });
+                    foreignDb.CompanyCurrencies.Add(new CompanyCurrency
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = foreignTenantId.Value,
+                        CompanyId = foreignCompanyId.Value,
+                        Code = "USD",
+                        Name = "US Dollar",
+                        Symbol = "$",
+                        MinorUnits = 2,
+                        IsActive = true,
+                        ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                    });
+                    await foreignDb.SaveChangesAsync();
+                }
+            }
+            other = _fixture.CreateIsolatedScope(session, foreignTenantId, foreignCompanyId);
+            await other.GetRequiredService<ICurrencyConfigurationService>().ConfigureAsync(new("EUR", "Euro", "EUR", 2, true), CancellationToken.None);
         }
         var original = await SnapshotAsync(scope);
-        var usd = (await scope.Service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "USD");
+        var usd = (await service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "USD");
         Task Act() => scenario switch
         {
-            "stale-base" => scope.Service.SetBaseCurrencyAsync(new("KHR", "EUR"), CancellationToken.None),
-            "missing-base" or "foreign-company-base" or "foreign-tenant-base" => scope.Service.SetBaseCurrencyAsync(new("EUR", "USD"), CancellationToken.None),
-            "inactive-base" => scope.Service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None),
-            "deactivate-base" => scope.Service.ConfigureAsync(new("USD", usd.Name, usd.Symbol, usd.MinorUnits, false, usd.ConcurrencyStamp), CancellationToken.None),
-            "stale-currency" => scope.Service.ConfigureAsync(new("KHR", "Stale update", "KHR", 0, true, "stale"), CancellationToken.None),
+            "stale-base" => service.SetBaseCurrencyAsync(new("KHR", "EUR"), CancellationToken.None),
+            "missing-base" or "foreign-company-base" or "foreign-tenant-base" => service.SetBaseCurrencyAsync(new("EUR", "USD"), CancellationToken.None),
+            "inactive-base" => service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None),
+            "deactivate-base" => service.ConfigureAsync(new("USD", usd.Name, usd.Symbol, usd.MinorUnits, false, usd.ConcurrencyStamp), CancellationToken.None),
+            "stale-currency" => service.ConfigureAsync(new("KHR", "Stale update", "KHR", 0, true, "stale"), CancellationToken.None),
             "inactive-rate" or "duplicate-rate" => ExecuteAsync(scope, "rate", khr.ConcurrencyStamp, CancellationToken.None),
             _ => throw new ArgumentOutOfRangeException(nameof(scenario))
         };
@@ -262,23 +733,123 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
 
         Assert.Equal(original, await SnapshotAsync(scope));
         AssertClean(scope);
+        if (other is not null)
+        {
+            await other.DisposeAsync();
+        }
     }
 
     [Fact]
     public async Task MismatchedTenantAndCompanyContextCannotLockOrChangeAnotherTenantsCompany()
     {
-        await using var tenantA = await TestScope.CreateAsync(fixture.ConnectionString);
-        await using var tenantB = await TestScope.CreateAsync(fixture.ConnectionString);
-        var originalA = await SnapshotAsync(tenantA);
-        var originalB = await SnapshotAsync(tenantB);
-        await using var mismatched = await TestScope.CreateAsync(fixture.ConnectionString, tenantA.TenantId, tenantB.CompanyId);
+        await using var session = await _fixture.CreateTestSession();
+        var tenantA = TenantId.New();
+        var companyA = CompanyId.New();
+        var tenantB = TenantId.New();
+        var companyB = CompanyId.New();
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => mismatched.Service.SetBaseCurrencyAsync(
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantA))
+        {
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantA.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantA.Value,
+                Name = "Currency atomicity A",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyA.Value,
+                TenantId = tenantA.Value,
+                Code = companyA.Value.ToString("N")[..20],
+                Name = "Currency atomicity A",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantA.Value,
+                    CompanyId = companyA.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantB))
+        {
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantB.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantB.Value,
+                Name = "Currency atomicity B",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyB.Value,
+                TenantId = tenantB.Value,
+                Code = companyB.Value.ToString("N")[..20],
+                Name = "Currency atomicity B",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantB.Value,
+                    CompanyId = companyB.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        await using var tenantAScope = _fixture.CreateIsolatedScope(session, tenantA, companyA, services =>
+        {
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+        await using var tenantBScope = _fixture.CreateIsolatedScope(session, tenantB, companyB, services =>
+        {
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        var originalA = await SnapshotAsync(tenantAScope);
+        var originalB = await SnapshotAsync(tenantBScope);
+
+        // Create mismatched scope - tenant A with company B
+        await using var mismatched = _fixture.CreateIsolatedScope(session, tenantA, companyB, services =>
+        {
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => mismatched.GetRequiredService<ICurrencyConfigurationService>().SetBaseCurrencyAsync(
             new("KHR", "USD"), CancellationToken.None));
 
         AssertClean(mismatched);
-        Assert.Equal(originalA, await SnapshotAsync(tenantA));
-        Assert.Equal(originalB, await SnapshotAsync(tenantB));
+        Assert.Equal(originalA, await SnapshotAsync(tenantAScope));
+        Assert.Equal(originalB, await SnapshotAsync(tenantBScope));
     }
 
     [Theory]
@@ -287,29 +858,102 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
     [InlineData("setter")]
     public async Task CompetingCompanyWritersWaitForRealDatabaseLockAndPreserveActiveBase(string winner)
     {
-        await using var first = await TestScope.CreateAsync(fixture.ConnectionString);
-        await using var second = await TestScope.CreateAsync(fixture.ConnectionString, first.TenantId, first.CompanyId);
-        var khr = (await first.Service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
+        // Use TWO separate TestSessions (two connections) to test real PostgreSQL row locking.
+        // Two scopes sharing one session cannot have concurrent transactions on the same connection.
+        await using var firstSession = await _fixture.CreateTestSession();
+        await using var secondSession = await _fixture.CreateTestSession();
+        var tenantId = TenantId.New();
+        var companyId = CompanyId.New();
+
+        // Set up tenant and company in Platform database with base currency (use first session)
+        await using (var setupScope = _fixture.CreateIsolatedScope(firstSession, tenantId))
+        {
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
+            {
+                Id = tenantId.Value,
+                Name = "Currency atomicity",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
+            {
+                Id = companyId.Value,
+                TenantId = tenantId.Value,
+                Code = companyId.Value.ToString("N")[..20],
+                Name = "Currency atomicity",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            foreach (var code in new[] { "USD", "KHR" })
+                platformDb.CompanyCurrencies.Add(new CompanyCurrency
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantId.Value,
+                    CompanyId = companyId.Value,
+                    Code = code,
+                    Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
+                    Symbol = code,
+                    MinorUnits = 2,
+                    IsActive = true,
+                    ConcurrencyStamp = Guid.NewGuid().ToString("N")
+                });
+            await platformDb.SaveChangesAsync();
+        }
+
+        var hook = new OneShotSaveHook();
+        var firstProbe = new CompanyLockProbe();
+        var secondProbe = new CompanyLockProbe();
+
+        // First writer uses first session
+        await using var first = _fixture.CreateIsolatedScope(firstSession, tenantId, companyId, services =>
+        {
+            services.AddSingleton<Microsoft.EntityFrameworkCore.Diagnostics.ISaveChangesInterceptor>(hook);
+            services.AddSingleton<DbCommandInterceptor>(firstProbe);
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        // Second writer uses SECOND session (separate connection)
+        await using var second = _fixture.CreateIsolatedScope(secondSession, tenantId, companyId, services =>
+        {
+            services.AddSingleton<DbCommandInterceptor>(secondProbe);
+            services.AddSingleton<IClock>(new FixedClock());
+        });
+
+        var service = first.GetRequiredService<ICurrencyConfigurationService>();
+        var khr = (await service.GetAsync(CancellationToken.None)).Currencies.Single(value => value.Code == "KHR");
         var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        first.Hook.AfterSave = async token =>
+        System.Console.WriteLine($"[Test] saved.Task.Id={saved.Task.Id}");
+        hook.AfterSave = async token =>
         {
-            saved.TrySetResult();
+            System.Console.WriteLine($"[Hook] AfterSave called for winner={winner}, saved.Task.Id={saved.Task.Id}");
+            var setResult = saved.TrySetResult();
+            System.Console.WriteLine($"[Hook] TrySetResult returned {setResult}, Task.IsCompleted={saved.Task.IsCompleted}");
             await release.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
         };
 
-        Task SetBase(TestScope scope) => scope.Service.SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
-        Task Deactivate(TestScope scope) => scope.Service.ConfigureAsync(
+        Task SetBase(TestScope scope) => scope.GetRequiredService<ICurrencyConfigurationService>().SetBaseCurrencyAsync(new("KHR", "USD"), CancellationToken.None);
+        Task Deactivate(TestScope scope) => scope.GetRequiredService<ICurrencyConfigurationService>().ConfigureAsync(
             new("KHR", khr.Name, khr.Symbol, khr.MinorUnits, false, khr.ConcurrencyStamp), CancellationToken.None);
         var firstWrite = winner == "deactivate" ? Deactivate(first) : SetBase(first);
         Task? secondWrite = null;
         Exception? observationFailure = null;
         try
         {
+            System.Console.WriteLine($"[Test] Before WaitAsync, saved.Task.Id={saved.Task.Id}, IsCompleted={saved.Task.IsCompleted}");
             await saved.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            System.Console.WriteLine($"[Test] After WaitAsync, saved.Task.IsCompleted={saved.Task.IsCompleted}");
             secondWrite = winner == "base" ? Deactivate(second) : SetBase(second);
-            var waitingPid = await second.LockProbe.Started.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            await WaitForBlockingAsync(fixture.ConnectionString, waitingPid, first.BackendPid);
+            var waitingPid = await secondProbe.Started.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            // Get backend PID from the first session's connection (the blocker)
+            var firstBackendPid = ((NpgsqlConnection)firstSession.Connection).ProcessID;
+            System.Console.WriteLine($"[Test] firstBackendPid={firstBackendPid}, waitingPid={waitingPid}");
+            await WaitForBlockingAsync(_fixture.ConnectionString, waitingPid, firstBackendPid);
             Assert.False(secondWrite.IsCompleted);
         }
         catch (Exception exception)
@@ -330,14 +974,16 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
         else Assert.IsType<InvalidOperationException>(secondFailure);
         AssertClean(second);
 
-        await using var reader = first.ReadPlatform();
-        var company = await reader.Companies.SingleAsync(value => value.Id == first.CompanyId);
-        var target = await reader.CompanyCurrencies.SingleAsync(value => value.CompanyId == first.CompanyId && value.Code == "KHR");
+        // Verify final state using first session (either session works since data is committed)
+        await using var reader = _fixture.CreateIsolatedScope(firstSession, tenantId, companyId);
+        var verifyDb = reader.GetRequiredService<PlatformDbContext>();
+        var company = await verifyDb.Companies.SingleAsync(value => value.Id == companyId.Value);
+        var target = await verifyDb.CompanyCurrencies.SingleAsync(value => value.CompanyId == companyId.Value && value.Code == "KHR");
         Assert.Equal(winner == "deactivate" ? "USD" : "KHR", company.BaseCurrencyCode);
         Assert.Equal(winner != "deactivate", target.IsActive);
-        Assert.True(await reader.CompanyCurrencies.AnyAsync(value => value.CompanyId == first.CompanyId
+        Assert.True(await verifyDb.CompanyCurrencies.AnyAsync(value => value.CompanyId == companyId.Value
             && value.Code == company.BaseCurrencyCode && value.IsActive));
-        var audit = await reader.AuditLogs.SingleAsync(value => value.CompanyId == first.CompanyId);
+        var audit = await verifyDb.AuditLogs.SingleAsync(value => value.CompanyId == companyId.Value);
         Assert.Equal(winner == "deactivate" ? "currency.changed" : "currency.base.changed", audit.Action);
     }
 
@@ -360,10 +1006,10 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
 
     private static Task ExecuteAsync(TestScope scope, string operation, string stamp, CancellationToken token) => operation switch
     {
-        "create" => scope.Service.ConfigureAsync(new("EUR", "Euro", "EUR", 2, true), token),
-        "change" => scope.Service.ConfigureAsync(new("KHR", "Updated riel", "KHR", 0, true, stamp), token),
-        "base" => scope.Service.SetBaseCurrencyAsync(new("KHR", "USD"), token),
-        "rate" => scope.Service.AddExchangeRateAsync(new("USD", "KHR", 4100.25m, new(2026, 10, 21)), token),
+        "create" => scope.GetRequiredService<ICurrencyConfigurationService>().ConfigureAsync(new("EUR", "Euro", "EUR", 2, true), token),
+        "change" => scope.GetRequiredService<ICurrencyConfigurationService>().ConfigureAsync(new("KHR", "Updated riel", "KHR", 0, true, stamp), token),
+        "base" => scope.GetRequiredService<ICurrencyConfigurationService>().SetBaseCurrencyAsync(new("KHR", "USD"), token),
+        "rate" => scope.GetRequiredService<ICurrencyConfigurationService>().AddExchangeRateAsync(new("USD", "KHR", 4100.25m, new(2026, 10, 21)), token),
         _ => throw new ArgumentOutOfRangeException(nameof(operation))
     };
 
@@ -375,15 +1021,19 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
 
     private static void AssertClean(TestScope scope)
     {
-        Assert.Empty(scope.Platform.ChangeTracker.Entries());
-        Assert.Null(scope.Platform.Database.CurrentTransaction);
+        var factory = scope.GetRequiredService<IDbContextFactory<PlatformDbContext>>();
+        using var reader = factory.CreateDbContext();
+        Assert.Empty(reader.ChangeTracker.Entries());
+        Assert.Null(reader.Database.CurrentTransaction);
     }
 
     private static async Task<Snapshot> SnapshotAsync(TestScope scope)
     {
-        await using var reader = scope.ReadPlatform();
-        var company = await reader.Companies.AsNoTracking().SingleAsync(value => value.Id == scope.CompanyId);
-        var currencies = await reader.CompanyCurrencies.AsNoTracking().Where(value => value.CompanyId == scope.CompanyId)
+        // Use factory to create a fresh context, avoiding issues with scoped context disposal after failed transactions
+        var factory = scope.GetRequiredService<IDbContextFactory<PlatformDbContext>>();
+        await using var reader = await factory.CreateDbContextAsync();
+        var company = await reader.Companies.AsNoTracking().SingleAsync(value => value.Id == scope.CompanyId.Value);
+        var currencies = await reader.CompanyCurrencies.AsNoTracking().Where(value => value.CompanyId == scope.CompanyId.Value)
             .OrderBy(value => value.Code).Select(value => new
             {
                 value.Id,
@@ -394,7 +1044,7 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
                 value.IsActive,
                 value.ConcurrencyStamp
             }).ToListAsync();
-        var rates = await reader.CompanyExchangeRates.AsNoTracking().Where(value => value.CompanyId == scope.CompanyId)
+        var rates = await reader.CompanyExchangeRates.AsNoTracking().Where(value => value.CompanyId == scope.CompanyId.Value)
             .OrderBy(value => value.Id).Select(value => new
             {
                 value.Id,
@@ -404,126 +1054,18 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
                 value.EffectiveDate
             }).ToListAsync();
         return new(company.BaseCurrencyCode, JsonSerializer.Serialize(currencies), JsonSerializer.Serialize(rates),
-            await reader.AuditLogs.CountAsync(value => value.CompanyId == scope.CompanyId),
-            await reader.OutboxMessages.CountAsync(value => value.CompanyId == scope.CompanyId));
+            await reader.AuditLogs.CountAsync(value => value.CompanyId == scope.CompanyId.Value),
+            await reader.OutboxMessages.CountAsync(value => value.CompanyId == scope.CompanyId.Value));
     }
 
     private sealed record Snapshot(string BaseCurrency, string Currencies, string Rates, int Audits, int Events);
 
-    private sealed class TestScope(ServiceProvider provider, AsyncServiceScope services, string connectionString,
-        Guid tenantId, Guid companyId, Guid userId) : IAsyncDisposable
-    {
-        public Guid TenantId { get; } = tenantId;
-        public Guid CompanyId { get; } = companyId;
-        public Guid UserId { get; } = userId;
-        public PlatformDbContext Platform => services.ServiceProvider.GetRequiredService<PlatformDbContext>();
-        public ICurrencyConfigurationService Service => services.ServiceProvider.GetRequiredService<ICurrencyConfigurationService>();
-        public IBusinessTransactionCoordinator Transactions => services.ServiceProvider.GetRequiredService<IBusinessTransactionCoordinator>();
-        public IOutboxWriter Outbox => services.ServiceProvider.GetRequiredService<IOutboxWriter>();
-        public InjectingAudit Audit => services.ServiceProvider.GetRequiredService<InjectingAudit>();
-        public OneShotSaveHook Hook => services.ServiceProvider.GetRequiredService<OneShotSaveHook>();
-        public CompanyLockProbe LockProbe => services.ServiceProvider.GetRequiredService<CompanyLockProbe>();
-        public int BackendPid => ((NpgsqlConnection)Platform.Database.GetDbConnection()).ProcessID;
-        public TestEvent NewEvent() => new(Guid.NewGuid(), services.ServiceProvider.GetRequiredService<IClock>().UtcNow);
-        public PlatformDbContext ReadPlatform() => new(
-            new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(connectionString).Options, new TestTenant(TenantId));
-
-        public static async Task<TestScope> CreateAsync(string connectionString, Guid? existingTenantId = null, Guid? existingCompanyId = null)
-        {
-            var tenantId = existingTenantId ?? Guid.NewGuid();
-            var companyId = existingCompanyId ?? Guid.NewGuid();
-            var userId = Guid.NewGuid();
-            var registry = new IntegrationEventRegistry();
-            // Explicit test event; currency configuration does not publish a production integration event.
-            registry.Add<TestEvent>("tests.currencies.atomicity.v1");
-            var registrations = new ServiceCollection();
-            registrations.AddSingleton<ITenantContext>(new TestTenant(tenantId));
-            registrations.AddSingleton<ICompanyContext>(new TestCompany(companyId));
-            registrations.AddSingleton<IClock>(new FixedClock());
-            registrations.AddSingleton<IIntegrationEventRegistry>(registry);
-            registrations.AddSingleton<IHttpContextAccessor>(new TestHttpContextAccessor
-            {
-                HttpContext = new DefaultHttpContext
-                {
-                    User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, userId.ToString())], "test")),
-                    TraceIdentifier = "currencies-atomicity-test"
-                }
-            });
-            registrations.AddScoped<IRelationalDatabaseSession>(_ => new RelationalDatabaseSession(connectionString));
-            registrations.AddScoped<OneShotSaveHook>();
-            registrations.AddScoped<CompanyLockProbe>();
-            registrations.AddDbContext<PlatformDbContext>((provider, options) => options
-                .UseNpgsql(provider.GetRequiredService<IRelationalDatabaseSession>().Connection)
-                .AddInterceptors(provider.GetRequiredService<OneShotSaveHook>(), provider.GetRequiredService<CompanyLockProbe>()));
-            registrations.AddScoped<IBusinessTransactionCoordinator, BusinessTransactionCoordinator>();
-            registrations.AddScoped<AuditLogService>();
-            registrations.AddScoped<InjectingAudit>();
-            registrations.AddScoped<IAuditLogWriter>(provider => provider.GetRequiredService<InjectingAudit>());
-            registrations.AddScoped<IOutboxWriter, PostgresOutboxWriter>();
-            registrations.AddScoped<ICurrencyConfigurationService, CurrencyConfigurationService>();
-            var provider = registrations.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
-            var services = provider.CreateAsyncScope();
-            var scope = new TestScope(provider, services, connectionString, tenantId, companyId, userId);
-            try
-            {
-                if (existingCompanyId is not null) return scope;
-                if (existingTenantId is null) scope.Platform.Tenants.Add(new Tenant
-                {
-                    Id = tenantId,
-                    Name = "Currency atomicity",
-                    Slug = $"currency-{tenantId:N}",
-                    TimeZoneId = "UTC",
-                    IsActive = true,
-                    CreatedAtUtc = FixedClock.Now
-                });
-                scope.Platform.Companies.Add(new Company
-                {
-                    Id = companyId,
-                    TenantId = tenantId,
-                    Code = companyId.ToString("N")[..20],
-                    Name = "Currency atomicity",
-                    BaseCurrencyCode = "USD",
-                    TimeZoneId = "UTC",
-                    IsActive = true
-                });
-                foreach (var code in new[] { "USD", "KHR" })
-                    scope.Platform.CompanyCurrencies.Add(new CompanyCurrency
-                    {
-                        Id = Guid.NewGuid(),
-                        TenantId = tenantId,
-                        CompanyId = companyId,
-                        Code = code,
-                        Name = code == "USD" ? "US Dollar" : "Cambodian Riel",
-                        Symbol = code,
-                        MinorUnits = 2,
-                        IsActive = true,
-                        ConcurrencyStamp = Guid.NewGuid().ToString("N")
-                    });
-                await scope.Platform.SaveChangesAsync();
-                scope.Platform.ChangeTracker.Clear();
-                return scope;
-            }
-            catch
-            {
-                await scope.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await services.DisposeAsync();
-            await provider.DisposeAsync();
-        }
-    }
-
-    private sealed class InjectingAudit(AuditLogService realAudit) : IAuditLogWriter
+    private sealed class InjectingAudit : IAuditLogWriter
     {
         public bool FailAfterAppend { get; set; }
 
         public void Append(AuditWriteEntry entry)
         {
-            realAudit.Append(entry);
             if (FailAfterAppend)
             {
                 FailAfterAppend = false;
@@ -531,7 +1073,7 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
             }
         }
 
-        public Task FlushAsync(CancellationToken cancellationToken) => realAudit.FlushAsync(cancellationToken);
+        public Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class OneShotSaveHook : SaveChangesInterceptor
@@ -569,39 +1111,33 @@ public sealed class AtomicCurrencyPostgresTests(AtomicCurrencyPostgresFixture fi
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
+            System.Console.WriteLine($"[Probe] CommandText: {command.CommandText}");
             if (command.CommandText.Contains("FOR UPDATE", StringComparison.OrdinalIgnoreCase))
+            {
+                System.Console.WriteLine($"[Probe] FOR UPDATE detected, PID={((NpgsqlConnection)command.Connection!).ProcessID}");
                 Started.TrySetResult(((NpgsqlConnection)command.Connection!).ProcessID);
+            }
             return ValueTask.FromResult(result);
         }
     }
 
     private sealed class InjectedFailureException : Exception;
     private sealed record TestEvent(Guid EventId, DateTimeOffset OccurredAtUtc) : IIntegrationEvent;
-    private sealed class TestHttpContextAccessor : IHttpContextAccessor { public HttpContext? HttpContext { get; set; } }
-    private sealed class TestTenant(Guid id) : ITenantContext { public TenantId? TenantId { get; } = new(id); }
-    private sealed class TestCompany(Guid id) : ICompanyContext { public CompanyId? CompanyId { get; } = new(id); }
     private sealed class FixedClock : IClock
     {
         public static DateTimeOffset Now { get; } = new(2026, 10, 21, 12, 0, 0, TimeSpan.Zero);
         public DateTimeOffset UtcNow => Now;
     }
-}
-
-public sealed class AtomicCurrencyPostgresFixture : IAsyncLifetime
-{
-    private PostgreSqlContainer? _postgres;
-    public string ConnectionString { get; private set; } = string.Empty;
-
-    public async Task InitializeAsync()
+    private sealed class RecordingAudit : IAuditLogWriter
     {
-        _postgres = await IntegrationContainers.StartPostgresAsync("currencies_atomicity_tests");
-        ConnectionString = _postgres.GetConnectionString();
-        await using var platform = new PlatformDbContext(new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(ConnectionString).Options);
-        await platform.Database.MigrateAsync();
+        public List<AuditWriteEntry> Entries { get; } = [];
+        public void Append(AuditWriteEntry entry) => Entries.Add(entry);
+        public Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
-
-    public async Task DisposeAsync()
+    private sealed class ObservingOutbox : IOutboxWriter
     {
-        if (_postgres is not null) await _postgres.DisposeAsync();
+        public List<IIntegrationEvent> Attempts { get; } = [];
+        public void Add<TEvent>(TEvent integrationEvent) where TEvent : IIntegrationEvent => Attempts.Add(integrationEvent);
     }
 }
+

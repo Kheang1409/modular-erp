@@ -331,6 +331,7 @@ public sealed class HistoricalAgingPostgresFixture : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _postgres = await IntegrationContainers.StartPostgresAsync("historical_aging_tests");
+        await IntegrationContainers.EnsurePgTrgmAsync(_postgres);
         await using var migration = new AccountingDbContext(new DbContextOptionsBuilder<AccountingDbContext>()
             .UseNpgsql(ConnectionString).Options);
         await migration.Database.MigrateAsync();

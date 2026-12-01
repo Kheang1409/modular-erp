@@ -12,8 +12,18 @@ public sealed class HcmPayrollAdjustmentsPostgresTests
     [Fact]
     public async Task PayrollAdjustmentMigrationsCreateScopedTablesAndIdempotencyIndexes()
     {
-        await using var postgres = await IntegrationContainers.StartPostgresAsync("hcm_payroll_adjustments_tests");
-        var options = new DbContextOptionsBuilder<HcmDbContext>().UseNpgsql(postgres.GetConnectionString(),
+        await using var postgres = await IntegrationContainers.StartPostgresAsync("hcm_payroll_adjustments_tests", true);
+        var connString = postgres.GetConnectionString();
+
+        // Ensure pg_trgm extension is created in the test database
+        await using (var conn = new NpgsqlConnection(connString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = new NpgsqlCommand("CREATE EXTENSION IF NOT EXISTS pg_trgm;", conn);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var options = new DbContextOptionsBuilder<HcmDbContext>().UseNpgsql(connString,
             npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "hcm")).Options;
         await using (var database = new HcmDbContext(options))
         {

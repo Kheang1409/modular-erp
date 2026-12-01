@@ -77,11 +77,17 @@ public sealed class QueueLeaseMigrationPostgresTests
         services.AddScoped<ExecutionOrganizationContext>();
         services.AddScoped(_ => new MigrationJob(jobGate));
         services.AddScoped<IIntegrationEventConsumer<LegacyEvent>>(_ => new MigrationConsumer(outboxGate));
+        // Add IDbContextFactory to the service provider
+        services.AddSingleton<IDbContextFactory<PlatformDbContext>>(new TestDbContextFactory(options));
         await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
-        using var jobWorker = new PostgresBackgroundJobWorker(provider.GetRequiredService<IServiceScopeFactory>(), jobRegistry,
+        using var jobWorker = new PostgresBackgroundJobWorker(
+            provider.GetRequiredService<IDbContextFactory<PlatformDbContext>>(),
+            provider.GetRequiredService<IServiceScopeFactory>(), jobRegistry,
             Options.Create(new BackgroundJobOptions { Enabled = true, LeaseSeconds = 30 }), clock,
             NullLogger<PostgresBackgroundJobWorker>.Instance);
-        using var outboxWorker = new PostgresOutboxWorker(provider.GetRequiredService<IServiceScopeFactory>(), eventRegistry,
+        using var outboxWorker = new PostgresOutboxWorker(
+            provider.GetRequiredService<IDbContextFactory<PlatformDbContext>>(),
+            provider.GetRequiredService<IServiceScopeFactory>(), eventRegistry,
             Options.Create(new OutboxOptions { Enabled = true, LeaseSeconds = 30, MaxAttempts = 5 }), clock,
             NullLogger<PostgresOutboxWorker>.Instance);
 
@@ -348,5 +354,10 @@ public sealed class QueueLeaseMigrationPostgresTests
     {
         public Task HandleAsync(LegacyEvent integrationEvent, IntegrationEventContext context, CancellationToken cancellationToken) =>
             gate.WaitAsync(new(context.MessageId, context.TenantId.Value, context.CompanyId.Value, context.Attempt, context.CorrelationId, integrationEvent.Label), cancellationToken);
+    }
+
+    private sealed class TestDbContextFactory(DbContextOptions<PlatformDbContext> options) : IDbContextFactory<PlatformDbContext>
+    {
+        public PlatformDbContext CreateDbContext() => new PlatformDbContext(options);
     }
 }

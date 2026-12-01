@@ -26,6 +26,7 @@ public sealed class ContactsAuthorizationTests
             [("/api/v1/contacts/{id:guid}/archive", "POST")] = ContactsPermissions.Archive,
             [("/api/v1/contacts/{id:guid}/reactivate", "POST")] = ContactsPermissions.Archive,
             [("/api/v1/contacts/import", "POST")] = ContactsPermissions.Import,
+            [("/api/v1/contacts/template", "GET")] = ContactsPermissions.Import,
             [("/api/v1/contacts/export", "GET")] = ContactsPermissions.Export
         };
 

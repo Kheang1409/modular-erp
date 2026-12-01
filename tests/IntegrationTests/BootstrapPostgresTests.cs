@@ -22,6 +22,7 @@ public sealed class BootstrapPostgresTests
     public async Task FreshStartupCreatesAdministratorOrganizationBaseCurrencyAndPermissions()
     {
         await using var postgres = await IntegrationContainers.StartPostgresAsync("bootstrap_fresh_tests");
+        await IntegrationContainers.EnsurePgTrgmAsync(postgres);
         await using var app = CreateApplication(postgres.GetConnectionString(), currency: " usd ");
 
         // Exercise the public startup path: the company does not exist in PostgreSQL when bootstrap begins.
@@ -77,6 +78,7 @@ public sealed class BootstrapPostgresTests
     public async Task RestartPreservesIdentityOrganizationAndCustomizedCurrencyWithoutDuplicates()
     {
         await using var postgres = await IntegrationContainers.StartPostgresAsync("bootstrap_restart_tests");
+        await IntegrationContainers.EnsurePgTrgmAsync(postgres);
         await using (var first = CreateApplication(postgres.GetConnectionString()))
         {
             await first.InitializeDatabaseAsync(first.Services.GetRequiredService<IPermissionRegistry>());
@@ -125,6 +127,7 @@ public sealed class BootstrapPostgresTests
     public async Task ExistingBusinessMembershipBackfillsCurrencyWithoutReplacingOrganization()
     {
         await using var postgres = await IntegrationContainers.StartPostgresAsync("bootstrap_existing_tests");
+        await IntegrationContainers.EnsurePgTrgmAsync(postgres);
         await using var app = CreateApplication(postgres.GetConnectionString());
         await using var database = CreateDatabase(postgres.GetConnectionString());
         await database.Database.MigrateAsync();

@@ -150,6 +150,8 @@ public sealed class PayWayServiceTests
     private sealed class InvoiceDirectory(CustomerInvoiceDto invoice) : ICustomerInvoiceService
     {
         public Task<IReadOnlyList<CustomerInvoiceDto>> ListAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<CustomerInvoicePage> SearchAsync(CustomerInvoiceQuery query, CancellationToken cancellationToken) =>
+            Task.FromResult(new CustomerInvoicePage([invoice], 1, query.Page, query.PageSize));
         public Task<CustomerInvoiceDto> GetAsync(Guid id, CancellationToken cancellationToken) =>
             id == invoice.Id ? Task.FromResult(invoice) : throw new KeyNotFoundException();
         public Task<CustomerInvoiceDto> CreateFromSalesOrderAsync(CreateCustomerInvoiceRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
@@ -161,6 +163,8 @@ public sealed class PayWayServiceTests
     {
         public CreatePaymentRequest? LastRequest { get; private set; }
         public Task<IReadOnlyList<PaymentDto>> ListAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<PaymentPage> SearchAsync(PaymentQuery query, CancellationToken cancellationToken) =>
+            Task.FromResult(new PaymentPage([], 0, query.Page, query.PageSize));
         public Task<PaymentDto> GetAsync(Guid id, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<PaymentDto> CreateAsync(CreatePaymentRequest request, CancellationToken cancellationToken)
         {

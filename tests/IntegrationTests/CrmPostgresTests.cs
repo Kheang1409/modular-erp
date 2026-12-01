@@ -13,6 +13,7 @@ public sealed class CrmPostgresTests
         var postgres = await IntegrationContainers.StartPostgresAsync("crm_tests");
         await using (postgres)
         {
+            await IntegrationContainers.EnsurePgTrgmAsync(postgres);
             var tenant = Guid.NewGuid(); var companyA = Guid.NewGuid(); var companyB = Guid.NewGuid();
             var options = new DbContextOptionsBuilder<CrmDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
             await using (var migration = new CrmDbContext(options)) await migration.Database.MigrateAsync();

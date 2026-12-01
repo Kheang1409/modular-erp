@@ -1,92 +1,147 @@
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Auditing;
+using Erp.Infrastructure.Persistence;
 using Erp.Modules.Contacts;
 using Erp.SharedKernel;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.AspNetCore.Http;
-using Erp.Infrastructure.Persistence;
-using Npgsql;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Erp.IntegrationTests;
 
-public sealed class ContactsPostgresTests
+public sealed class ContactsPostgresTests : IClassFixture<StandaloneTestFixture>
 {
+    private readonly StandaloneTestFixture _fixture;
+
+    public ContactsPostgresTests(StandaloneTestFixture fixture)
+    {
+        _fixture = fixture;
+    }
+
     [Fact]
     public async Task ContactsAreCompanyIsolatedAndConcurrencyIsEnforced()
     {
-        var postgres = await IntegrationContainers.StartPostgresAsync("contacts_tests");
-        await using (postgres)
+        var tenantId = TenantId.New();
+        var companyA = CompanyId.New();
+        var companyB = CompanyId.New();
+
+        // Create a test session with a shared connection for all scopes in this test
+        await using var session = await _fixture.CreateTestSession();
+
+        // Set up tenant and company in Platform database with base currency
+        await using (var setupScope = _fixture.CreateIsolatedScope(session, tenantId))
         {
-            var tenant = Guid.NewGuid(); var companyA = Guid.NewGuid(); var companyB = Guid.NewGuid();
-            var options = new DbContextOptionsBuilder<ContactsDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
-            await using (var migration = new ContactsDbContext(options)) await migration.Database.MigrateAsync();
-            var contactId = Guid.NewGuid();
-            await using (var write = new ContactsDbContext(options, new TenantContext(tenant), new CompanyContext(companyA)))
+            var platformDb = setupScope.GetRequiredService<PlatformDbContext>();
+            var slug = "test-tenant-" + tenantId.Value.ToString("N")[..8];
+            platformDb.Tenants.Add(new Tenant
             {
-                write.Contacts.Add(ContactFor(contactId, tenant, companyA));
-                await write.SaveChangesAsync();
-            }
-            await using var visible = new ContactsDbContext(options, new TenantContext(tenant), new CompanyContext(companyA));
-            await using var hidden = new ContactsDbContext(options, new TenantContext(tenant), new CompanyContext(companyB));
-            Assert.Equal(contactId, await visible.Contacts.Select(x => x.Id).SingleAsync());
-            Assert.Equal("billing@example.test", await visible.ContactEmails.Select(x => x.Address).SingleAsync());
-            Assert.Empty(await hidden.Contacts.ToListAsync());
-            Assert.Empty(await hidden.ContactEmails.ToListAsync());
-
-            var audit = new RecordingAudit();
-            await using var serviceConnection = new NpgsqlConnection(postgres.GetConnectionString());
-            await using var platformContext = new PlatformDbContext(
-                new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(serviceConnection).Options,
-                new TenantContext(tenant));
-            await using (var serviceContext = new ContactsDbContext(
-                new DbContextOptionsBuilder<ContactsDbContext>().UseNpgsql(serviceConnection).Options,
-                new TenantContext(tenant), new CompanyContext(companyA)))
+                Id = tenantId.Value,
+                Name = "Test Tenant",
+                Slug = slug,
+                TimeZoneId = "UTC",
+                IsActive = true,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+            platformDb.Companies.Add(new Company
             {
-                var service = new ContactService(serviceContext, new TenantContext(tenant), new CompanyContext(companyA),
-                    new FixedClock(), audit, new HttpContextAccessor(), new BusinessTransactionCoordinator(platformContext));
-                var supplier = await service.CreateAsync(new(ContactKind.Organization, "Supplier One", null, null,
-                    "Supplier One", "primary@supplier.test", null, null, null, IsSupplier: true,
-                    EmailAddresses: [new("primary@supplier.test", true), new("orders@supplier.test")]), CancellationToken.None);
-                Assert.True(supplier.IsSupplier);
-                Assert.Equal(2, supplier.EmailAddresses.Count);
-                Assert.Equal(supplier.Id, Assert.Single((await service.SearchAsync(new(IsSupplier: true), CancellationToken.None)).Items).Id);
-                var changed = await service.UpdateAsync(supplier.Id, new(ContactKind.Organization, "Supplier Updated", null,
-                    null, "Supplier One", supplier.Email, null, null, null, supplier.ConcurrencyStamp, IsSupplier: true), CancellationToken.None);
-                var archived = await service.SetArchivedAsync(changed.Id, changed.ConcurrencyStamp, true, CancellationToken.None);
-                Assert.True(archived.IsArchived);
-                Assert.Equal(["contacts.created", "contacts.updated", "contacts.archived"], audit.Entries.Select(value => value.Action));
-            }
-
-            var first = await visible.Contacts.SingleAsync(value => value.Id == contactId);
-            await using (var competing = new ContactsDbContext(options, new TenantContext(tenant), new CompanyContext(companyA)))
+                Id = companyA.Value,
+                TenantId = tenantId.Value,
+                Name = "Test Company A",
+                Code = "TESTA",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            platformDb.Companies.Add(new Company
             {
-                var second = await competing.Contacts.SingleAsync(value => value.Id == contactId); second.DisplayName = "Second writer"; second.ConcurrencyStamp = Guid.NewGuid().ToString("N");
-                await competing.SaveChangesAsync();
-            }
-            first.DisplayName = "Stale writer"; first.ConcurrencyStamp = Guid.NewGuid().ToString("N");
-            await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => visible.SaveChangesAsync());
+                Id = companyB.Value,
+                TenantId = tenantId.Value,
+                Name = "Test Company B",
+                Code = "TESTB",
+                BaseCurrencyCode = "USD",
+                TimeZoneId = "UTC",
+                IsActive = true
+            });
+            platformDb.CompanyCurrencies.Add(new CompanyCurrency
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenantId.Value,
+                CompanyId = companyA.Value,
+                Code = "USD",
+                Name = "US Dollar",
+                Symbol = "$",
+                MinorUnits = 2,
+                IsActive = true,
+                ConcurrencyStamp = Guid.NewGuid().ToString("N")
+            });
+            platformDb.CompanyCurrencies.Add(new CompanyCurrency
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenantId.Value,
+                CompanyId = companyB.Value,
+                Code = "USD",
+                Name = "US Dollar",
+                Symbol = "$",
+                MinorUnits = 2,
+                IsActive = true,
+                ConcurrencyStamp = Guid.NewGuid().ToString("N")
+            });
+            await platformDb.SaveChangesAsync();
+            // Explicitly dispose to ensure transaction cleanup on shared connection
+            await platformDb.DisposeAsync();
         }
+
+        // Test ContactService with full DI - create initial contact for isolation test (without audit)
+        await using var setupServiceScope = _fixture.CreateIsolatedScope(session, tenantId, companyA);
+        var setupService = setupServiceScope.GetRequiredService<IContactService>();
+        var contact = await setupService.CreateAsync(new(ContactKind.Organization, "Acme", null, null,
+            "Acme", "billing@example.test", null, null, null, IsCustomer: true,
+            EmailAddresses: [new("billing@example.test", true)]), CancellationToken.None);
+        var contactId = contact.Id;
+
+        // Test company isolation at DbContext level (read-only)
+        await using var scopeA = _fixture.CreateIsolatedScope(session, tenantId, companyA);
+        await using var scopeB = _fixture.CreateIsolatedScope(session, tenantId, companyB);
+        var dbA = scopeA.GetRequiredService<ContactsDbContext>();
+        var dbB = scopeB.GetRequiredService<ContactsDbContext>();
+
+        // Verify company isolation - companyA can see, companyB cannot
+        Assert.Equal(contactId, await dbA.Contacts.Select(x => x.Id).SingleAsync());
+        Assert.Empty(await dbB.Contacts.ToListAsync());
+
+        // Now test with audit - create supplier, update, archive
+        var audit = new RecordingAudit();
+        await using var serviceScope = _fixture.CreateIsolatedScope(session, tenantId, companyA, services =>
+        {
+            services.AddSingleton<IAuditLogWriter>(audit);
+        });
+        var service = serviceScope.GetRequiredService<IContactService>();
+        var supplier = await service.CreateAsync(new(ContactKind.Organization, "Supplier One", null, null,
+            "Supplier One", "primary@supplier.test", null, null, null, IsSupplier: true,
+            EmailAddresses: [new("primary@supplier.test", true), new("orders@supplier.test")]), CancellationToken.None);
+        Assert.True(supplier.IsSupplier);
+        Assert.Equal(2, supplier.EmailAddresses.Count);
+        Assert.Equal(supplier.Id, Assert.Single((await service.SearchAsync(new(IsSupplier: true), CancellationToken.None)).Items).Id);
+        var changed = await service.UpdateAsync(supplier.Id, new(ContactKind.Organization, "Supplier Updated", null,
+            null, "Supplier One", supplier.Email, null, null, null, supplier.ConcurrencyStamp, IsSupplier: true), CancellationToken.None);
+        var archived = await service.SetArchivedAsync(changed.Id, changed.ConcurrencyStamp, true, CancellationToken.None);
+        Assert.True(archived.IsArchived);
+        Assert.Equal(["contacts.created", "contacts.updated", "contacts.archived"], audit.Entries.Select(value => value.Action));
+
+        // Test concurrency
+        await using var scope1 = _fixture.CreateIsolatedScope(session, tenantId, companyA);
+        await using var scope2 = _fixture.CreateIsolatedScope(session, tenantId, companyA);
+        var db1 = scope1.GetRequiredService<ContactsDbContext>();
+        var db2 = scope2.GetRequiredService<ContactsDbContext>();
+        var first = await db1.Contacts.SingleAsync(value => value.Id == contactId);
+        var second = await db2.Contacts.SingleAsync(value => value.Id == contactId);
+        second.DisplayName = "Second writer";
+        second.ConcurrencyStamp = Guid.NewGuid().ToString("N");
+        await db2.SaveChangesAsync();
+        first.DisplayName = "Stale writer";
+        first.ConcurrencyStamp = Guid.NewGuid().ToString("N");
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => db1.SaveChangesAsync());
     }
 
-    private static Contact ContactFor(Guid id, Guid tenant, Guid company) => new()
-    {
-        Id = id,
-        TenantId = tenant,
-        CompanyId = company,
-        Kind = ContactKind.Organization,
-        DisplayName = "Acme",
-        OrganizationName = "Acme",
-        IsCustomer = true,
-        CreatedAtUtc = DateTimeOffset.UtcNow,
-        UpdatedAtUtc = DateTimeOffset.UtcNow,
-        ConcurrencyStamp = Guid.NewGuid().ToString("N")
-        ,
-        EmailAddresses = [new ContactEmailAddress { Id = Guid.NewGuid(), TenantId = tenant, CompanyId = company,
-            ContactId = id, Address = "billing@example.test", IsPrimary = true }]
-    };
-    private sealed class TenantContext(Guid id) : ITenantContext { public TenantId? TenantId { get; } = new(id); }
-    private sealed class CompanyContext(Guid id) : ICompanyContext { public CompanyId? CompanyId { get; } = new(id); }
-    private sealed class FixedClock : IClock { public DateTimeOffset UtcNow => new(2026, 9, 14, 18, 30, 0, TimeSpan.Zero); }
     private sealed class RecordingAudit : IAuditLogWriter
     {
         public List<AuditWriteEntry> Entries { get; } = [];

@@ -362,7 +362,14 @@ public sealed class QueueLeasePostgresTests(QueueLeasePostgresFixture fixture)
             var company = new TestCompany(CompanyId);
             var clock = new ProviderClock(Time);
             var audit = new AuditLogService(database, new TestTenant(TenantId), company, new HttpContextAccessor(), clock);
-            var service = new QueueOperationsService(database, company, clock, audit, new BusinessTransactionCoordinator(database));
+            // Build a minimal service provider for BusinessTransactionCoordinator
+            var services = new ServiceCollection();
+            services.AddSingleton(options);
+            services.AddHttpContextAccessor();
+            services.AddScoped<ExecutionOrganizationContext>();
+            var provider = services.BuildServiceProvider();
+            var coordinator = new BusinessTransactionCoordinator(provider.GetRequiredService<IDbContextFactory<PlatformDbContext>>(), provider);
+            var service = new QueueOperationsService(database, company, clock, audit, coordinator);
             var replayed = outbox
                 ? await service.ReplayOutboxAsync(ItemId, cancellationToken)
                 : await service.ReplayJobAsync(ItemId, cancellationToken);
@@ -446,11 +453,16 @@ public sealed class QueueLeasePostgresTests(QueueLeasePostgresFixture fixture)
             registrations.AddScoped<ExecutionOrganizationContext>();
             registrations.AddScoped<ControlledJob>();
             registrations.AddScoped<IIntegrationEventConsumer<WorkEvent>, ControlledConsumer>();
+            // Simple factory for tests
+            var dbContextFactory = new TestDbContextFactory(options);
+            registrations.AddSingleton<IDbContextFactory<PlatformDbContext>>(dbContextFactory);
             registrations.AddSingleton(provider => new PostgresOutboxWorker(
+                provider.GetRequiredService<IDbContextFactory<PlatformDbContext>>(),
                 provider.GetRequiredService<IServiceScopeFactory>(), events,
                 Options.Create(new OutboxOptions { LeaseSeconds = 10, MaxAttempts = maximumAttempts }), time,
                 new CapturingLogger<PostgresOutboxWorker>(log)));
             registrations.AddSingleton(provider => new PostgresBackgroundJobWorker(
+                provider.GetRequiredService<IDbContextFactory<PlatformDbContext>>(),
                 provider.GetRequiredService<IServiceScopeFactory>(), jobs,
                 Options.Create(new BackgroundJobOptions { LeaseSeconds = 10 }), time,
                 new CapturingLogger<PostgresBackgroundJobWorker>(log)));
@@ -546,6 +558,11 @@ public sealed class QueueLeasePostgresTests(QueueLeasePostgresFixture fixture)
     {
         public Task HandleAsync(WorkEvent integrationEvent, IntegrationEventContext context, CancellationToken cancellationToken) =>
             gate.EnterAsync(integrationEvent.EventId, context.Attempt, context.TenantId, context.CompanyId, context.CorrelationId, execution, cancellationToken);
+    }
+
+    private sealed class TestDbContextFactory(DbContextOptions<PlatformDbContext> options) : IDbContextFactory<PlatformDbContext>
+    {
+        public PlatformDbContext CreateDbContext() => new PlatformDbContext(options);
     }
 }
 

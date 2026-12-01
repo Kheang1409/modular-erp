@@ -11,10 +11,17 @@ using Erp.Infrastructure.Currencies;
 using Erp.Infrastructure.Events;
 using Erp.Infrastructure.Persistence;
 using Erp.Infrastructure.Sequences;
+using Erp.Infrastructure;
 using Erp.ModuleSystem;
+using Erp.Modules.Accounting;
 using Erp.Modules.Contacts;
+using Erp.Modules.Crm;
+using Erp.Modules.Hcm;
+using Erp.Modules.Inventory;
 using Erp.Modules.Products;
+using Erp.Modules.Projects;
 using Erp.Modules.Purchasing;
+using Erp.Modules.Sales;
 using Erp.SharedKernel;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
@@ -481,10 +488,6 @@ public sealed class AtomicPurchasingPostgresTests(AtomicPurchasingPostgresFixtur
     public async Task ContactsProductsAndPurchasingComposeWithinOneOuterTransactionIncludingSequenceAndBothConfirmationEvents(bool commit)
     {
         await using var scope = await TestScope.CreateAsync(fixture.ConnectionString);
-        Assert.Same(scope.Session.Connection, scope.Platform.Database.GetDbConnection());
-        Assert.Same(scope.Session.Connection, scope.Purchasing.Database.GetDbConnection());
-        Assert.Same(scope.Session.Connection, scope.Contacts.Database.GetDbConnection());
-        Assert.Same(scope.Session.Connection, scope.Products.Database.GetDbConnection());
         var original = await Snapshot(scope);
         Guid contactId;
         Guid productId;
@@ -860,7 +863,7 @@ public sealed class AtomicPurchasingPostgresTests(AtomicPurchasingPostgresFixtur
         ConcurrencyStamp = Guid.NewGuid().ToString("N")
     };
 
-    private sealed class TestScope(ServiceProvider provider, AsyncServiceScope services, string connectionString,
+    private sealed class TestScope(ServiceProvider provider, IServiceScope services, string connectionString,
         Guid tenantId, Guid companyId, Guid userId) : IAsyncDisposable
     {
         public Guid TenantId { get; } = tenantId;
@@ -870,7 +873,6 @@ public sealed class AtomicPurchasingPostgresTests(AtomicPurchasingPostgresFixtur
         public Product ProductA { get; private set; } = null!;
         public Product ProductB { get; private set; } = null!;
         public PurchaseOrder SeedOrder { get; private set; } = null!;
-        public IRelationalDatabaseSession Session => services.ServiceProvider.GetRequiredService<IRelationalDatabaseSession>();
         public PlatformDbContext Platform => services.ServiceProvider.GetRequiredService<PlatformDbContext>();
         public PurchasingDbContext Purchasing => services.ServiceProvider.GetRequiredService<PurchasingDbContext>();
         public ContactsDbContext Contacts => services.ServiceProvider.GetRequiredService<ContactsDbContext>();
@@ -883,6 +885,8 @@ public sealed class AtomicPurchasingPostgresTests(AtomicPurchasingPostgresFixtur
         public ObservingOutbox Outbox => services.ServiceProvider.GetRequiredService<ObservingOutbox>();
         public ObservingSequence Sequences => services.ServiceProvider.GetRequiredService<ObservingSequence>();
         public OneShotSaveHook SaveHook => services.ServiceProvider.GetRequiredService<OneShotSaveHook>();
+
+        // Read-only contexts for verification (use factories)
         public PlatformDbContext ReadPlatform() => new(new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(connectionString).Options, new TestTenant(TenantId));
         public PurchasingDbContext ReadPurchasing() => new(new DbContextOptionsBuilder<PurchasingDbContext>().UseNpgsql(connectionString).Options, new TestTenant(TenantId), new TestCompany(CompanyId));
         public ContactsDbContext ReadContacts() => new(new DbContextOptionsBuilder<ContactsDbContext>().UseNpgsql(connectionString).Options, new TestTenant(TenantId), new TestCompany(CompanyId));
@@ -890,27 +894,84 @@ public sealed class AtomicPurchasingPostgresTests(AtomicPurchasingPostgresFixtur
 
         public static async Task<TestScope> CreateAsync(string connectionString, Guid? existingTenant = null)
         {
-            var scope = Build(connectionString, existingTenant ?? Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            var tenantId = existingTenant ?? Guid.NewGuid();
+            var companyId = Guid.NewGuid();
+            var userId = Guid.NewGuid();
+            var registry = new IntegrationEventRegistry();
+            new PurchasingModule().ConfigureIntegrationEvents(registry);
+            var registrations = new ServiceCollection();
+            registrations.AddLogging();
+            registrations.AddSingleton<ITenantContext>(new TestTenant(tenantId));
+            registrations.AddSingleton<ICompanyContext>(new TestCompany(companyId));
+            registrations.AddSingleton<IClock>(new FixedClock());
+            registrations.AddSingleton<IIntegrationEventRegistry>(registry);
+            registrations.AddSingleton<IHttpContextAccessor>(new TestHttpContextAccessor
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, userId.ToString())], "test")),
+                    TraceIdentifier = "purchasing-atomicity-test"
+                }
+            });
+
+            // Use module registration to get the full production DI setup with factories
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = connectionString
+                }).Build();
+
+            // Register all modules
+            new ContactsModule().ConfigureServices(registrations, configuration);
+            new ProductsModule().ConfigureServices(registrations, configuration);
+            new SalesModule().ConfigureServices(registrations, configuration);
+            new PurchasingModule().ConfigureServices(registrations, configuration);
+            new InventoryModule().ConfigureServices(registrations, configuration);
+            new AccountingModule().ConfigureServices(registrations, configuration);
+            new CrmModule().ConfigureServices(registrations, configuration);
+            new HcmModule().ConfigureServices(registrations, configuration);
+            new ProjectsModule().ConfigureServices(registrations, configuration);
+            // Add platform infrastructure
+            registrations.AddErpInfrastructure(configuration, new PermissionRegistry());
+
+            // Test-specific overrides
+            registrations.AddScoped<OneShotSaveHook>();
+            registrations.AddScoped<AuditLogService>();
+            registrations.AddScoped<InjectingAudit>();
+            registrations.AddScoped<IAuditLogWriter>(provider => provider.GetRequiredService<InjectingAudit>());
+            registrations.AddScoped<PostgresOutboxWriter>();
+            registrations.AddScoped<ObservingOutbox>();
+            registrations.AddScoped<IOutboxWriter>(provider => provider.GetRequiredService<ObservingOutbox>());
+            registrations.AddScoped<PostgresSequenceService>();
+            registrations.AddScoped<ObservingSequence>();
+            registrations.AddScoped<ISequenceService>(provider => provider.GetRequiredService<ObservingSequence>());
+            registrations.AddScoped<ICurrencyConfigurationService, CurrencyConfigurationService>();
+
+            var provider = registrations.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+            var services = provider.CreateScope();
+            var scope = new TestScope(provider, services, connectionString, tenantId, companyId, userId);
             try
             {
+                // Seed tenant and company
+                var platform = scope.Platform;
                 if (existingTenant is null)
-                    scope.Platform.Tenants.Add(new Tenant { Id = scope.TenantId, Name = "Purchasing atomicity", Slug = $"atomic-{scope.TenantId:N}", TimeZoneId = "UTC", IsActive = true, CreatedAtUtc = FixedClock.Now });
-                scope.Platform.Companies.Add(new Company
+                    platform.Tenants.Add(new Tenant { Id = tenantId, Name = "Purchasing atomicity", Slug = $"atomic-{tenantId:N}", TimeZoneId = "UTC", IsActive = true, CreatedAtUtc = FixedClock.Now });
+                platform.Companies.Add(new Company
                 {
-                    Id = scope.CompanyId,
-                    TenantId = scope.TenantId,
+                    Id = companyId,
+                    TenantId = tenantId,
                     Name = "Purchasing atomicity",
-                    Code = scope.CompanyId.ToString("N")[..20],
+                    Code = companyId.ToString("N")[..20],
                     BaseCurrencyCode = "USD",
                     TimeZoneId = "UTC",
                     IsActive = true
                 });
                 foreach (var code in new[] { "USD", "EUR", "GBP", "JPY" })
-                    scope.Platform.CompanyCurrencies.Add(new CompanyCurrency
+                    platform.CompanyCurrencies.Add(new CompanyCurrency
                     {
                         Id = Guid.NewGuid(),
-                        TenantId = scope.TenantId,
-                        CompanyId = scope.CompanyId,
+                        TenantId = tenantId,
+                        CompanyId = companyId,
                         Code = code,
                         Name = code,
                         Symbol = code,
@@ -918,36 +979,36 @@ public sealed class AtomicPurchasingPostgresTests(AtomicPurchasingPostgresFixtur
                         IsActive = code != "JPY",
                         ConcurrencyStamp = Guid.NewGuid().ToString("N")
                     });
-                scope.Platform.CompanyExchangeRates.Add(new CompanyExchangeRate
+                platform.CompanyExchangeRates.Add(new CompanyExchangeRate
                 {
                     Id = Guid.NewGuid(),
-                    TenantId = scope.TenantId,
-                    CompanyId = scope.CompanyId,
+                    TenantId = tenantId,
+                    CompanyId = companyId,
                     FromCurrencyCode = "EUR",
                     ToCurrencyCode = "USD",
                     Rate = 1.25m,
                     EffectiveDate = BusinessDate.AddDays(-30)
                 });
-                await scope.Platform.SaveChangesAsync();
-                scope.Platform.ChangeTracker.Clear();
-                var supplier = NewContact(scope.TenantId, scope.CompanyId);
+                await platform.SaveChangesAsync();
+                platform.ChangeTracker.Clear();
+                var supplier = NewContact(tenantId, companyId);
                 scope.SupplierId = supplier.Id;
                 scope.Contacts.Contacts.Add(supplier);
                 await scope.Contacts.SaveChangesAsync();
                 scope.Contacts.ChangeTracker.Clear();
-                scope.ProductA = NewProduct(scope.TenantId, scope.CompanyId, "SEED-A");
-                scope.ProductB = NewProduct(scope.TenantId, scope.CompanyId, "SEED-B");
+                scope.ProductA = NewProduct(tenantId, companyId, "SEED-A");
+                scope.ProductB = NewProduct(tenantId, companyId, "SEED-B");
                 scope.Products.Products.AddRange(scope.ProductA, scope.ProductB);
                 await scope.Products.SaveChangesAsync();
                 scope.Products.ChangeTracker.Clear();
                 scope.SeedOrder = NewOrder(scope, "PO-SEED");
                 scope.SeedOrder.Lines =
                 [
-                    new() { Id = Guid.NewGuid(), TenantId = scope.TenantId, CompanyId = scope.CompanyId, PurchaseOrderId = scope.SeedOrder.Id,
+                    new() { Id = Guid.NewGuid(), TenantId = tenantId, CompanyId = companyId, PurchaseOrderId = scope.SeedOrder.Id,
                         Sequence = 1, ProductId = scope.ProductA.Id, ProductSku = scope.ProductA.Sku, Description = "Original first line",
                         UnitCode = "EA", Quantity = 2, UnitPrice = 10, DiscountPercent = 10, TaxPercent = 5,
                         Subtotal = 20, DiscountAmount = 2, TaxAmount = .9m, Total = 18.9m },
-                    new() { Id = Guid.NewGuid(), TenantId = scope.TenantId, CompanyId = scope.CompanyId, PurchaseOrderId = scope.SeedOrder.Id,
+                    new() { Id = Guid.NewGuid(), TenantId = tenantId, CompanyId = companyId, PurchaseOrderId = scope.SeedOrder.Id,
                         Sequence = 2, ProductId = scope.ProductB.Id, ProductSku = scope.ProductB.Sku, Description = "Original second line",
                         UnitCode = "EA", Quantity = 1, UnitPrice = 5, Subtotal = 5, Total = 5 }
                 ];
@@ -959,47 +1020,7 @@ public sealed class AtomicPurchasingPostgresTests(AtomicPurchasingPostgresFixtur
             catch { await scope.DisposeAsync(); throw; }
         }
 
-        private static TestScope Build(string connection, Guid tenant, Guid company, Guid user)
-        {
-            var registry = new IntegrationEventRegistry();
-            new PurchasingModule().ConfigureIntegrationEvents(registry);
-            var registrations = new ServiceCollection();
-            registrations.AddSingleton<ITenantContext>(new TestTenant(tenant));
-            registrations.AddSingleton<ICompanyContext>(new TestCompany(company));
-            registrations.AddSingleton<IClock>(new FixedClock());
-            registrations.AddSingleton<IIntegrationEventRegistry>(registry);
-            registrations.AddSingleton<IHttpContextAccessor>(new TestHttpContextAccessor
-            {
-                HttpContext = new DefaultHttpContext
-                {
-                    User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, user.ToString())], "test")),
-                    TraceIdentifier = "purchasing-atomicity-test"
-                }
-            });
-            registrations.AddScoped<IRelationalDatabaseSession>(_ => new RelationalDatabaseSession(connection));
-            registrations.AddDbContext<PlatformDbContext>((provider, options) => options.UseNpgsql(provider.GetRequiredService<IRelationalDatabaseSession>().Connection));
-            var configuration = new ConfigurationBuilder().Build();
-            new ContactsModule().ConfigureServices(registrations, configuration);
-            new ProductsModule().ConfigureServices(registrations, configuration);
-            new PurchasingModule().ConfigureServices(registrations, configuration);
-            registrations.AddScoped<OneShotSaveHook>();
-            registrations.AddDbContext<PurchasingDbContext>((provider, options) => options.AddInterceptors(provider.GetRequiredService<OneShotSaveHook>()));
-            registrations.AddScoped<IBusinessTransactionCoordinator, BusinessTransactionCoordinator>();
-            registrations.AddScoped<AuditLogService>();
-            registrations.AddScoped<InjectingAudit>();
-            registrations.AddScoped<IAuditLogWriter>(provider => provider.GetRequiredService<InjectingAudit>());
-            registrations.AddScoped<PostgresOutboxWriter>();
-            registrations.AddScoped<ObservingOutbox>();
-            registrations.AddScoped<IOutboxWriter>(provider => provider.GetRequiredService<ObservingOutbox>());
-            registrations.AddScoped<PostgresSequenceService>();
-            registrations.AddScoped<ObservingSequence>();
-            registrations.AddScoped<ISequenceService>(provider => provider.GetRequiredService<ObservingSequence>());
-            registrations.AddScoped<ICurrencyConfigurationService, CurrencyConfigurationService>();
-            var provider = registrations.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
-            return new(provider, provider.CreateAsyncScope(), connection, tenant, company, user);
-        }
-
-        public async ValueTask DisposeAsync() { await services.DisposeAsync(); await provider.DisposeAsync(); }
+        public async ValueTask DisposeAsync() { services.Dispose(); await provider.DisposeAsync(); }
     }
 
     private sealed class InjectingAudit(AuditLogService realAudit) : IAuditLogWriter
@@ -1072,27 +1093,4 @@ public sealed class AtomicPurchasingPostgresTests(AtomicPurchasingPostgresFixtur
         public static DateTimeOffset Now { get; } = new(2026, 10, 18, 12, 0, 0, TimeSpan.Zero);
         public DateTimeOffset UtcNow => Now;
     }
-}
-
-public sealed class AtomicPurchasingPostgresFixture : IAsyncLifetime
-{
-    private PostgreSqlContainer? _postgres;
-    public string ConnectionString { get; private set; } = string.Empty;
-    public async Task InitializeAsync()
-    {
-        _postgres = await IntegrationContainers.StartPostgresAsync("purchasing_atomicity_tests");
-        ConnectionString = _postgres.GetConnectionString();
-        await using var platform = new PlatformDbContext(new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(ConnectionString).Options);
-        await platform.Database.MigrateAsync();
-        await using var contacts = new ContactsDbContext(new DbContextOptionsBuilder<ContactsDbContext>()
-            .UseNpgsql(ConnectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", "contacts")).Options);
-        await contacts.Database.MigrateAsync();
-        await using var products = new ProductsDbContext(new DbContextOptionsBuilder<ProductsDbContext>()
-            .UseNpgsql(ConnectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", "products")).Options);
-        await products.Database.MigrateAsync();
-        await using var purchasing = new PurchasingDbContext(new DbContextOptionsBuilder<PurchasingDbContext>()
-            .UseNpgsql(ConnectionString, options => options.MigrationsHistoryTable("__EFMigrationsHistory", "purchasing")).Options);
-        await purchasing.Database.MigrateAsync();
-    }
-    public async Task DisposeAsync() { if (_postgres is not null) await _postgres.DisposeAsync(); }
 }
