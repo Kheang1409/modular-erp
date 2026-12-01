@@ -17,10 +17,23 @@ public sealed class CrmModule : IErpModule
     public Assembly ComponentAssembly => typeof(CrmModule).Assembly;
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration)
     {
-        services.AddDbContext<CrmDbContext>((provider, options) => options.UseNpgsql(
-            provider.GetRequiredService<IRelationalDatabaseSession>().Connection,
-            postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "crm")));
-        services.AddScoped<ILeadService, LeadService>(); services.AddScoped<IOpportunityService, OpportunityService>(); services.AddScoped<IActivityService, ActivityService>(); services.AddScoped<ICrmLeadDirectory, CrmLeadDirectory>();
+        var connectionString = configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+        services.AddDbContextPool<CrmDbContext>((provider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "crm"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        services.AddPooledDbContextFactory<CrmDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "crm"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        services.AddScoped<ILeadService, LeadService>();
+        services.AddScoped<IOpportunityService, OpportunityService>();
+        services.AddScoped<IActivityService, ActivityService>();
+        services.AddScoped<ICrmLeadDirectory, CrmLeadDirectory>();
         services.AddScoped<IModuleDatabaseInitializer, CrmDatabaseInitializer>();
     }
     public void ConfigureEndpoints(IEndpointRouteBuilder endpoints) => endpoints.MapCrmEndpoints();

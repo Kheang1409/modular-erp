@@ -93,7 +93,7 @@ public sealed record LeadDto(Guid Id, string Title, Guid? ContactId, string? Con
     LeadState State, string? LostReason, string? Notes, bool IsArchived, DateTimeOffset CreatedAtUtc,
     DateTimeOffset UpdatedAtUtc, string ConcurrencyStamp);
 public sealed record LeadQuery(string? Search = null, LeadState? State = null, bool IncludeArchived = false,
-    Guid? AssignedUserId = null, int Page = 1, int PageSize = 25);
+    Guid? AssignedUserId = null, string? Sort = "updatedAt", bool Descending = true, int Page = 1, int PageSize = 25);
 public sealed record LeadPage(int Page, int PageSize, int Total, IReadOnlyList<LeadDto> Items);
 public sealed record LeadTransitionRequest(string ConcurrencyStamp, string? Reason = null);
 public sealed record LeadAssignmentRequest(string ConcurrencyStamp, Guid? AssignedUserId);
@@ -110,7 +110,7 @@ public sealed record OpportunityDto(Guid Id, Guid? SourceLeadId, Guid? ContactId
     DateOnly? PlannedCloseDate, OpportunityState State, string? LostReason, string? Notes, bool IsArchived,
     DateTimeOffset CreatedAtUtc, DateTimeOffset UpdatedAtUtc, string ConcurrencyStamp);
 public sealed record OpportunityQuery(string? Search = null, OpportunityState? State = null, Guid? StageId = null,
-    bool IncludeArchived = false, Guid? AssignedUserId = null, int Page = 1, int PageSize = 25);
+    bool IncludeArchived = false, Guid? AssignedUserId = null, string? Sort = "updatedAt", bool Descending = true, int Page = 1, int PageSize = 25);
 public sealed record OpportunityPage(int Page, int PageSize, int Total, IReadOnlyList<OpportunityDto> Items);
 public sealed record OpportunityStageRequest(string ConcurrencyStamp, Guid StageId, string? LostReason = null);
 public sealed record OpportunityAssignmentRequest(string ConcurrencyStamp, Guid? AssignedUserId);
