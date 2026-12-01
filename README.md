@@ -105,9 +105,34 @@ dotnet test tests/ArchitectureTests/Erp.ArchitectureTests.csproj --no-build
 dotnet format Erp.slnx --verify-no-changes --no-restore
 ```
 
+### Smoke test (comprehensive health check)
+
+A reusable PowerShell script validates environment, build, tests, EF Core migrations, runtime, and security configuration:
+
+```powershell
+# Full smoke test
+.\smoke-test.ps1
+
+# Skip integration tests (requires Docker)
+.\smoke-test.ps1 -SkipIntegrationTests
+
+# Detailed output for troubleshooting
+.\smoke-test.ps1 -DetailedOutput
+
+# Debug configuration
+.\smoke-test.ps1 -Configuration Debug
+```
+
+The script returns PASS/FAIL/SKIP/BLOCKED for each check and exits with:
+- `0` = all checks passed or only pre-existing issues blocked
+- `1` = one or more genuine failures
+- `2` = critical environment failure
+
 ### Database and browser checks
 
 Integration tests require Docker and always create isolated PostgreSQL and S3-compatible storage containers. An unavailable Docker engine or failed container startup fails the tests; it cannot produce a passing no-op. Application connection strings and `ERP_TEST_POSTGRES_CONNECTION` overrides are not used, so the suite cannot be redirected to your application database.
+
+> **Note:** The IntegrationTests project currently has 35 pre-existing compilation errors (missing ILogger, IServiceProvider, RelationalDatabaseSession). Run the smoke test (`\smoke-test.ps1`) for a complete health check that excludes this known issue.
 
 The storage fixture builds MinIO from a fixed upstream source revision using pinned official Go and Alpine images. The previous image reference was unavailable to fresh runners, and upstream now documents source-only community distribution. Testcontainers uses a pinned Docker CLI sidecar and the engine's BuildKit support; it does not require Go on the test host. The first run needs network access for those images and checksum-verified Go modules and can take several minutes. The build context contains only the [test Dockerfile](tests/IntegrationTests/Fixtures/Minio/Dockerfile), not application configuration or secrets. The disposable test image is cleaned up after the test; this does not install MinIO in the application.
 

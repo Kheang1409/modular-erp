@@ -60,4 +60,7 @@
   <Folder Name="/tests/HcmUnitTests/">
     <Project Path="tests/HcmUnitTests/Erp.Hcm.UnitTests.csproj" />
   </Folder>
+  <Folder Name="/tests/ObservabilityVerificationTests/">
+    <Project Path="tests/ObservabilityVerificationTests/Erp.ObservabilityVerificationTests.csproj" />
+  </Folder>
 </Solution>

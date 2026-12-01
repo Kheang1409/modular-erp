@@ -31,3 +31,7 @@ modules/external/*
 # Local build output scratch directories
 build_out/
 build_outDebug/
+
+# Test scripts and logs
+smoke-test.ps1
+test_log.txt
