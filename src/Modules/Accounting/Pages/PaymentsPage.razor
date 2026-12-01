@@ -1,6 +1,9 @@
 @page "/accounting/payments"
 @attribute [Authorize(Policy = AccountingPermissions.PaymentRead)]
+@using System.Net.Http.Json
+@using Erp.Modules.Accounting
 @inject HttpClient Http
+@inject NavigationManager Navigation
 
 <PageTitle>Payments</PageTitle>
 <div class="payments-page">
@@ -26,114 +29,203 @@
             </AuthorizeView>
         </Authorized>
     </AuthorizeView>
-    <article class="card contacts-card payments-register">
-        <div class="payments-section-heading"><div><p class="eyebrow">Cash and allocations</p><h2>Payment register</h2><p class="muted">Draft payments are never posted automatically.</p></div><span class="payments-count">@(_loading ? "Loading" : $"{_payments.Count} payments")</span></div>
-    @if (_loading) { <p role="status">Loading payments...</p> }
-    else if (_loadError is not null) { <div class="notice notice-error" role="alert">@_loadError <button type="button" @onclick="Load">Try again</button></div> }
-    else
-    {
+
+    @if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+
+    <article class="card contacts-card payments-register module-workspace">
         <AuthorizeView Policy="@AccountingPermissions.PaymentManage" Context="paymentAuth">
-            <section><h2>New payment</h2>
-                <EditForm Model="_form" OnValidSubmit="Create" FormName="payment" Context="paymentForm">
-                    <DataAnnotationsValidator /><ValidationSummary />
-                    <div class="content-grid">
-                        <label>Direction <InputSelect @bind-Value="_form.Direction">@foreach (var value in Enum.GetValues<PaymentDirection>()) { <option @key="value" value="@value">@value</option> }</InputSelect></label>
-                        <label>Customer or supplier ID <InputText @bind-Value="_form.PartyId" /></label>
-                        <label>Name <InputText @bind-Value="_form.PartyName" /></label>
-                        <label>Date <InputDate @bind-Value="_form.PaymentDate" /></label>
-                        <label>Currency <InputText @bind-Value="_form.CurrencyCode" maxlength="3" /></label>
-                        <label>Exchange rate <InputNumber @bind-Value="_form.ExchangeRate" /></label>
-                        <label>Amount <InputNumber @bind-Value="_form.Amount" /></label>
-                        <label>Reference <InputText @bind-Value="_form.Reference" /></label>
-                        <label>Invoice or bill ID (optional) <InputText @bind-Value="_form.DocumentId" /></label>
-                        <label>Allocated amount <InputNumber @bind-Value="_form.AllocatedAmount" /></label>
-                    </div>
-                    <button disabled="@_saving">Save draft</button>
-                </EditForm>
-            </section>
+            <Authorized>
+                <section class="module-panel master-data-import" aria-labelledby="payment-create-heading">
+                    <div class="section-heading"><div><p class="eyebrow">New payment</p><h2 id="payment-create-heading">Create draft</h2></div></div>
+                    <EditForm Model="_form" OnValidSubmit="Create" FormName="payment" Context="paymentForm">
+                        <DataAnnotationsValidator /><ValidationSummary />
+                        <div class="form-grid">
+                            <label>Direction <InputSelect @bind-Value="_form.Direction">@foreach (var value in Enum.GetValues<PaymentDirection>()) { <option @key="value" value="@value">@value</option> }</InputSelect></label>
+                            <label>Customer or supplier ID <InputText @bind-Value="_form.PartyId" /></label>
+                            <label>Name <InputText @bind-Value="_form.PartyName" /></label>
+                            <label>Date <InputDate @bind-Value="_form.PaymentDate" /></label>
+                            <label>Currency <InputText @bind-Value="_form.CurrencyCode" maxlength="3" /></label>
+                            <label>Exchange rate <InputNumber @bind-Value="_form.ExchangeRate" /></label>
+                            <label>Amount <InputNumber @bind-Value="_form.Amount" /></label>
+                            <label>Reference <InputText @bind-Value="_form.Reference" /></label>
+                            <label>Invoice or bill ID (optional) <InputText @bind-Value="_form.DocumentId" /></label>
+                            <label>Allocated amount <InputNumber @bind-Value="_form.AllocatedAmount" /></label>
+                        </div>
+                        <button type="submit" disabled="@_saving">@(_saving ? "Saving..." : "Save draft")</button>
+                    </EditForm>
+                </section>
+            </Authorized>
         </AuthorizeView>
+
         @if (_selected is not null)
         {
             <AuthorizeView Policy="@AccountingPermissions.PaymentPost" Context="postingAuth">
-                <section aria-labelledby="payment-posting-heading">
-                    <h2 id="payment-posting-heading" tabindex="-1" @ref="_postingHeading">Post payment @_selected.Number</h2>
-                    <p>@_selected.Direction: choose a bank account and a distinct @(_selected.Direction == PaymentDirection.CustomerReceipt ? "receivable" : "payable") account explicitly.</p>
-                    <EditForm Model="_posting" OnValidSubmit="PostSelected" FormName="post-payment" Context="postingForm">
-                        <div class="content-grid">
-                            <label>Posting journal <InputSelect @bind-Value="_posting.JournalId"><option value="@Guid.Empty">Select a journal</option>@foreach (var journal in _journals.Where(x => x.IsActive)) { <option @key="journal.Id" value="@journal.Id">@journal.Code - @journal.Name</option> }</InputSelect></label>
-                            <label>Bank account <InputSelect @bind-Value="_posting.BankAccountId" @bind-Value:after="BankChanged"><option value="@Guid.Empty">Select a bank account</option>@foreach (var account in EligibleAccounts(AccountType.Asset)) { <option @key="account.Id" value="@account.Id">@account.Code - @account.Name</option> }</InputSelect></label>
-                            <label>Control account <InputSelect @bind-Value="_posting.ControlAccountId"><option value="@Guid.Empty">Select a @(_selected.Direction == PaymentDirection.CustomerReceipt ? "receivable" : "payable") account</option>@foreach (var account in EligibleControlAccounts) { <option @key="account.Id" value="@account.Id">@account.Code - @account.Name</option> }</InputSelect></label>
-                        </div>
-                        <div class="action-bar"><button disabled="@_saving">Post payment</button><button type="button" class="button-secondary" disabled="@_saving" @onclick="DismissPosting">Cancel posting</button></div>
-                    </EditForm>
-                </section>
+                <Authorized>
+                    <section class="module-panel" aria-labelledby="payment-posting-heading">
+                        <h2 id="payment-posting-heading" tabindex="-1" @ref="_postingHeading">Post payment @_selected.Number</h2>
+                        <p>@_selected.Direction: choose a bank account and a distinct @(_selected.Direction == PaymentDirection.CustomerReceipt ? "receivable" : "payable") account explicitly.</p>
+                        <EditForm Model="_posting" OnValidSubmit="PostSelected" FormName="post-payment" Context="postingForm">
+                            <div class="form-grid">
+                                <label>Posting journal <InputSelect @bind-Value="_posting.JournalId"><option value="@Guid.Empty">Select a journal</option>@foreach (var journal in _journals.Where(x => x.IsActive)) { <option @key="journal.Id" value="@journal.Id">@journal.Code - @journal.Name</option> }</InputSelect></label>
+                                <label>Bank account <InputSelect @bind-Value="_posting.BankAccountId" @bind-Value:after="BankChanged"><option value="@Guid.Empty">Select a bank account</option>@foreach (var account in EligibleAccounts(AccountType.Asset)) { <option @key="account.Id" value="@account.Id">@account.Code - @account.Name</option> }</InputSelect></label>
+                                <label>Control account <InputSelect @bind-Value="_posting.ControlAccountId"><option value="@Guid.Empty">Select a @(_selected.Direction == PaymentDirection.CustomerReceipt ? "receivable" : "payable") account</option>@foreach (var account in EligibleControlAccounts) { <option @key="account.Id" value="@account.Id">@account.Code - @account.Name</option> }</InputSelect></label>
+                            </div>
+                            <div class="action-bar"><button type="submit" disabled="@_saving">@(_saving ? "Posting..." : "Post payment")</button><button type="button" class="button button-secondary" disabled="@_saving" @onclick="DismissPosting">Cancel posting</button></div>
+                        </EditForm>
+                    </section>
+                </Authorized>
             </AuthorizeView>
         }
-        @if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+
         @if (_message is not null) { <div class="notice notice-success" role="status">@_message</div> }
-        <div class="filter-bar payment-filters" role="search">
+
+        <EditForm Model="this" OnSubmit="SearchAsync" FormName="payment-search" class="filter-bar payment-filters" role="search">
             <label class="filter-search">Search payments<InputText @bind-Value="_search" placeholder="Number, customer, or reference" /></label>
             <label>Status<select @bind="_stateFilter"><option value="">All statuses</option>@foreach (var state in Enum.GetValues<PaymentState>()) { <option @key="state" value="@state">@state</option> }</select></label>
-            <button type="button" class="button-secondary" @onclick="ClearFilters">Clear filters</button>
-        </div>
-        @if (_payments.Count == 0) { <div class="empty-state"><h3>No payments yet</h3><p>Customer receipts and supplier payments will appear here.</p></div> }
-        else if (!FilteredPayments.Any()) { <div class="empty-state"><h3>No matching payments</h3><p>Try changing the status or search filters.</p></div> }
+            <label>Direction<select @bind="_directionFilter"><option value="">All directions</option>@foreach (var dir in Enum.GetValues<PaymentDirection>()) { <option @key="dir" value="@dir">@dir</option> }</select></label>
+            <label>From date<InputDate @bind-Value="_fromDate" /></label>
+            <label>To date<InputDate @bind-Value="_toDate" /></label>
+            <label>Sort by<select @bind="_sort"><option value="paymentDate">Payment date</option><option value="number">Number</option><option value="partyName">Party</option><option value="amount">Amount</option><option value="createdAt">Created</option></select></label>
+            <button type="submit">Apply filters</button>
+            <button type="button" class="button button-secondary" @onclick="ClearFilters">Clear filters</button>
+        </EditForm>
+
+        @if (_loading) { <div class="loading-state" role="status">Loading payments...</div> }
+        else if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+        else if (_page is null || _page.Items.Count == 0)
+        {
+            <div class="empty-state"><h3>No payments yet</h3><p>Customer receipts and supplier payments will appear here.</p></div>
+        }
         else
         {
+            <div class="list-meta"><strong>@_page.Total payment@(_page.Total == 1 ? "" : "s")</strong><span>Showing @_page.Items.Count on page @_page.Page</span></div>
             <div class="table-scroll" tabindex="0" role="region" aria-label="Payment register">
-                <table><caption>Payment register</caption>
-                    <thead><tr><th scope="col">Number</th><th scope="col">Party</th><th scope="col">Date</th><th scope="col">Amount</th><th scope="col">Allocated</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
-                    <tbody>@foreach (var payment in FilteredPayments)
+                <table class="data-table"><caption>Payment register</caption>
+                    <thead><tr><th scope="col">Number</th><th scope="col">Party</th><th scope="col">Date</th><th scope="col">Amount</th><th scope="col">Allocated</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+                    <tbody>@foreach (var payment in _page.Items)
                     {
-                        <tr @key="payment.Id"><td><strong>@payment.Number</strong><br /><small>@payment.Reference</small></td><td>@payment.PartyName</td><td>@payment.PaymentDate</td><td class="numeric">@payment.Amount.ToString("N2") @payment.CurrencyCode</td><td class="numeric">@payment.AllocatedAmount.ToString("N2")</td><td><span class="status-badge @PaymentStatusClass(payment.State)">@payment.State</span></td><td class="payment-actions">
+                        <tr @key="payment.Id"><td data-label="Number"><strong>@payment.Number</strong><br /><small>@payment.Reference</small></td><td data-label="Party">@payment.PartyName</td><td data-label="Date">@payment.PaymentDate.ToString("yyyy-MM-dd")</td><td class="numeric" data-label="Amount">@payment.Amount.ToString("N2") @payment.CurrencyCode</td><td class="numeric" data-label="Allocated">@payment.AllocatedAmount.ToString("N2")</td><td data-label="Status"><span class="status-badge @PaymentStatusClass(payment.State)">@payment.State</span></td><td data-label="Actions" class="payment-actions">
                             <AuthorizeView Policy="@AccountingPermissions.PaymentPost" Context="postAuth">
-                                @if (payment.State == PaymentState.Draft) { <button disabled="@_saving" @onclick="() => SelectForPosting(payment)">Post</button> }
-                                else if (payment.State == PaymentState.Posted) { <button class="button-secondary" disabled="@_saving" @onclick="() => Reverse(payment)">Reverse</button> }
+                                @if (payment.State == PaymentState.Draft) { <button type="button" class="button button-secondary button-small" disabled="@_busy" @onclick="() => SelectForPosting(payment)">Post</button> }
+                                else if (payment.State == PaymentState.Posted) { <button type="button" class="button button-secondary button-small" disabled="@_busy" @onclick="() => Reverse(payment)">Reverse</button> }
                             </AuthorizeView>
                         </td></tr>
                     }</tbody>
                 </table>
             </div>
+            <div class="list-footer">
+                <nav aria-label="Payment pages" class="pager">
+                    <a class="button button-secondary button-small @(EffectivePage <= 1 ? "is-disabled" : null)" aria-disabled="@(EffectivePage <= 1)" href="@(EffectivePage > 1 ? PageUrl(EffectivePage - 1) : null)">Previous</a>
+                    <span>Page @EffectivePage of @TotalPages</span>
+                    <a class="button button-secondary button-small @(EffectivePage >= TotalPages ? "is-disabled" : null)" aria-disabled="@(EffectivePage >= TotalPages)" href="@(EffectivePage < TotalPages ? PageUrl(EffectivePage + 1) : null)">Next</a>
+                </nav>
+            </div>
         }
-    }
     </article>
 </div>
 
 @code {
-    private readonly List<PaymentDto> _payments = [];
+    private PaymentPage? _page;
     private readonly List<JournalDto> _journals = [];
     private readonly List<AccountDto> _accounts = [];
     private readonly PaymentForm _form = new();
     private PostingForm _posting = new();
     private PaymentDto? _selected;
-    private bool _loading = true, _saving, _focusPosting, _confirming;
+    private bool _loading = true, _saving, _busy, _focusPosting, _confirming;
     private ElementReference _postingHeading;
-    private string? _loadError, _error, _message, _search = "", _stateFilter = "", _confirmMessage, _confirmError;
+    private string? _error, _message, _confirmMessage, _confirmError;
+    private string _search = "", _stateFilter = "", _directionFilter = "", _sort = "paymentDate";
+    private DateOnly? _fromDate, _toDate;
     [Parameter, SupplyParameterFromQuery(Name = "checkout")]
     public string? CheckoutToken { get; set; }
-    private IEnumerable<PaymentDto> FilteredPayments => _payments.Where(payment =>
-        (string.IsNullOrWhiteSpace(_search) ||
-            payment.Number.Contains(_search, StringComparison.OrdinalIgnoreCase) ||
-            payment.PartyName.Contains(_search, StringComparison.OrdinalIgnoreCase) ||
-            payment.Reference.Contains(_search, StringComparison.OrdinalIgnoreCase)) &&
-        (string.IsNullOrWhiteSpace(_stateFilter) || payment.State.ToString() == _stateFilter));
-    protected override Task OnInitializedAsync() => Load();
+
+    [SupplyParameterFromQuery(Name = "search")] public string? SearchQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "state")] public string? StateQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "direction")] public string? DirectionQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "fromDate")] public DateOnly? FromDateQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "toDate")] public DateOnly? ToDateQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "sort")] public string? SortQuery { get; set; }
+    [SupplyParameterFromQuery] public int Page { get; set; } = 1;
+
+    private static readonly string[] AllowedSorts = ["paymentDate", "number", "partyName", "amount", "createdAt"];
+
+    private int EffectivePage => Math.Max(1, Page);
+    private string EffectiveSort => AllowedSorts.Contains(SortQuery, StringComparer.OrdinalIgnoreCase) ? SortQuery! : "paymentDate";
+    private int TotalPages => Math.Max(1, (int)Math.Ceiling((_page?.Total ?? 0) / (double)(_page?.PageSize ?? 25)));
+
+    protected override async Task OnParametersSetAsync()
+    {
+        _search = string.IsNullOrWhiteSpace(SearchQuery) ? "" : SearchQuery.Trim();
+        _stateFilter = string.IsNullOrWhiteSpace(StateQuery) ? "" : StateQuery.Trim();
+        _directionFilter = string.IsNullOrWhiteSpace(DirectionQuery) ? "" : DirectionQuery.Trim();
+        _fromDate = FromDateQuery == default ? null : FromDateQuery;
+        _toDate = ToDateQuery == default ? null : ToDateQuery;
+        _sort = EffectiveSort;
+        await LoadAsync();
+    }
+
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (_focusPosting && _selected is not null) { _focusPosting = false; await _postingHeading.FocusAsync(); }
     }
-    private async Task Load()
+
+    private async Task SearchAsync()
     {
-        _loading = true; _loadError = null;
+        var url = $"/accounting/payments?page=1&search={Uri.EscapeDataString(_search)}&state={_stateFilter}&direction={_directionFilter}&fromDate={_fromDate:yyyy-MM-dd}&toDate={_toDate:yyyy-MM-dd}&sort={_sort}";
+        Navigation.NavigateTo(url);
+        await Task.CompletedTask;
+    }
+
+    private async Task LoadAsync()
+    {
+        _loading = true; _error = null;
         try
         {
-            _payments.Clear(); _payments.AddRange(await Http.GetFromJsonAsync<List<PaymentDto>>("api/v1/accounting/payments") ?? []);
+            // Load reference data
             _journals.Clear(); _journals.AddRange(await Http.GetFromJsonAsync<List<JournalDto>>("api/v1/accounting/journals") ?? []);
             _accounts.Clear(); _accounts.AddRange(await Http.GetFromJsonAsync<List<AccountDto>>("api/v1/accounting/accounts") ?? []);
+
+            // Load paged payments
+            var query = new PaymentQuery
+            {
+                Search = string.IsNullOrWhiteSpace(_search) ? null : _search,
+                State = Enum.TryParse<PaymentState>(_stateFilter, true, out var s) ? s : null,
+                Direction = Enum.TryParse<PaymentDirection>(_directionFilter, true, out var d) ? d : null,
+                FromDate = _fromDate,
+                ToDate = _toDate,
+                Sort = _sort,
+                Descending = true,
+                Page = EffectivePage,
+                PageSize = 25
+            };
+            _page = await Http.GetFromJsonAsync<PaymentPage>($"api/v1/accounting/payments/search?{ToQueryString(query)}");
         }
-        catch (HttpRequestException) { _loadError = "Payments could not be loaded."; }
-        finally { _loading = false; }
+        catch (HttpRequestException)
+        {
+            _error = "Payments could not be loaded.";
+        }
+        finally
+        {
+            _loading = false;
+        }
     }
+
+    private string ToQueryString(PaymentQuery query)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(query.Search)) parts.Add($"search={Uri.EscapeDataString(query.Search)}");
+        if (query.State.HasValue) parts.Add($"state={query.State.Value}");
+        if (query.Direction.HasValue) parts.Add($"direction={query.Direction.Value}");
+        if (query.PartyId.HasValue) parts.Add($"partyId={query.PartyId.Value}");
+        if (query.FromDate.HasValue) parts.Add($"fromDate={query.FromDate.Value:yyyy-MM-dd}");
+        if (query.ToDate.HasValue) parts.Add($"toDate={query.ToDate.Value:yyyy-MM-dd}");
+        parts.Add($"sort={query.Sort}");
+        parts.Add($"descending={query.Descending.ToString().ToLowerInvariant()}");
+        parts.Add($"page={query.Page}");
+        parts.Add($"pageSize={query.PageSize}");
+        return string.Join("&", parts);
+    }
+
     private async Task Create()
     {
         if (!Guid.TryParse(_form.PartyId, out var party)) { _error = "Enter a valid customer or supplier ID."; return; }
@@ -145,18 +237,27 @@
         }
         await Send(() => Http.PostAsJsonAsync("api/v1/accounting/payments", new CreatePaymentRequest(_form.Direction, party, _form.PartyName, _form.PaymentDate, _form.CurrencyCode, _form.ExchangeRate, _form.Amount, _form.Reference, allocations, Guid.NewGuid().ToString("N"))), "Payment draft created.");
     }
+
     private IEnumerable<AccountDto> EligibleAccounts(AccountType type) => _accounts.Where(x => x.IsActive && x.AllowDirectPosting && x.Type == type);
     private IEnumerable<AccountDto> EligibleControlAccounts => EligibleAccounts(_selected?.Direction == PaymentDirection.CustomerReceipt ? AccountType.Asset : AccountType.Liability).Where(x => x.Id != _posting.BankAccountId);
-    private void SelectForPosting(PaymentDto payment) { _selected = payment; _posting = new(); _focusPosting = true; _error = null; _message = null; }
+
+    private void SelectForPosting(PaymentDto payment)
+    {
+        _selected = payment; _posting = new(); _focusPosting = true; _error = null; _message = null;
+    }
+
     private void DismissPosting() { _selected = null; _focusPosting = false; _error = null; }
     private void BankChanged() { if (!EligibleControlAccounts.Any(x => x.Id == _posting.ControlAccountId)) _posting.ControlAccountId = Guid.Empty; }
+
     private static string PaymentStatusClass(PaymentState state) => state switch
     {
         PaymentState.Posted => "is-success",
         PaymentState.Reversed => "is-warning",
         _ => "is-neutral"
     };
-    private void ClearFilters() { _search = ""; _stateFilter = ""; }
+
+    private void ClearFilters() { _search = ""; _stateFilter = ""; _directionFilter = ""; _fromDate = null; _toDate = null; _sort = "paymentDate"; }
+
     private async Task ConfirmPayWay()
     {
         if (string.IsNullOrWhiteSpace(CheckoutToken)) return;
@@ -186,7 +287,7 @@
                 _confirmMessage = payment.State == PaymentState.Draft
                     ? $"Payment approved. Draft receipt {payment.Number} is ready for review and posting."
                     : $"Payment approved. Receipt {payment.Number} is already {payment.State.ToString().ToLowerInvariant()}.";
-                await Load();
+                await LoadAsync();
             }
             else
             {
@@ -202,6 +303,7 @@
             _confirming = false;
         }
     }
+
     private async Task PostSelected()
     {
         if (_selected is not { } payment) return;
@@ -209,16 +311,41 @@
             !EligibleAccounts(AccountType.Asset).Any(x => x.Id == _posting.BankAccountId) ||
             !EligibleControlAccounts.Any(x => x.Id == _posting.ControlAccountId))
         { _error = "Select an active journal, bank account, and a distinct receivable or payable account for this payment direction."; return; }
+        _busy = true;
         await Send(() => Http.PostAsJsonAsync($"api/v1/accounting/payments/{payment.Id}/post", new PostPaymentRequest(_posting.JournalId, _posting.BankAccountId, _posting.ControlAccountId, payment.ConcurrencyStamp, Guid.NewGuid().ToString("N"))), $"{payment.Number} posted.");
     }
+
     private Task Reverse(PaymentDto payment) => Send(() => Http.PostAsJsonAsync($"api/v1/accounting/payments/{payment.Id}/reverse", new ReversePaymentRequest(DateOnly.FromDateTime(DateTime.Today), Guid.NewGuid().ToString("N"))), $"{payment.Number} reversed.");
+
     private async Task Send(Func<Task<HttpResponseMessage>> action, string message)
     {
         _saving = true; _error = null; _message = null;
-        try { var response = await action(); if (response.IsSuccessStatusCode) { _selected = null; _message = message; await Load(); } else _error = await response.Content.ReadAsStringAsync(); }
-        catch (HttpRequestException) { _error = "The server could not be reached."; }
-        finally { _saving = false; }
+        try
+        {
+            var response = await action();
+            if (response.IsSuccessStatusCode)
+            {
+                _selected = null;
+                _message = message;
+                await LoadAsync();
+            }
+            else
+            {
+                _error = await response.Content.ReadAsStringAsync();
+            }
+        }
+        catch (HttpRequestException)
+        {
+            _error = "The server could not be reached.";
+        }
+        finally
+        {
+            _saving = false; _busy = false;
+        }
     }
+
+    private string PageUrl(int page) => $"/accounting/payments?page={page}&search={Uri.EscapeDataString(_search)}&state={_stateFilter}&direction={_directionFilter}&fromDate={_fromDate:yyyy-MM-dd}&toDate={_toDate:yyyy-MM-dd}&sort={_sort}";
+
     private sealed class PostingForm { public Guid JournalId { get; set; } public Guid BankAccountId { get; set; } public Guid ControlAccountId { get; set; } }
     private sealed class PaymentForm { public PaymentDirection Direction { get; set; } [System.ComponentModel.DataAnnotations.Required] public string PartyId { get; set; } = ""; [System.ComponentModel.DataAnnotations.Required] public string PartyName { get; set; } = ""; public DateOnly PaymentDate { get; set; } = DateOnly.FromDateTime(DateTime.Today); [System.ComponentModel.DataAnnotations.Required] public string CurrencyCode { get; set; } = "USD"; public decimal ExchangeRate { get; set; } = 1; public decimal Amount { get; set; } [System.ComponentModel.DataAnnotations.Required] public string Reference { get; set; } = ""; public string DocumentId { get; set; } = ""; public decimal AllocatedAmount { get; set; } }
 }

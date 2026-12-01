@@ -66,5 +66,89 @@ public sealed record SupplierBillPostedEvent(Guid EventId, DateTimeOffset Occurr
 public sealed record PaymentPostedEvent(Guid EventId, DateTimeOffset OccurredAtUtc, Guid PaymentId, string Number, PaymentDirection Direction, Guid PartyId, string CurrencyCode, decimal Amount) : IIntegrationEvent;
 public sealed record PaymentReversedEvent(Guid EventId, DateTimeOffset OccurredAtUtc, Guid PaymentId, string Number) : IIntegrationEvent;
 public sealed record FiscalPeriodClosedEvent(Guid EventId, DateTimeOffset OccurredAtUtc, Guid PeriodId, string Name, DateOnly StartsOn, DateOnly EndsOn) : IIntegrationEvent;
+// Query and Page types for pagination
+public sealed record JournalEntryQuery(
+    string? Search = null,
+    JournalEntryState? State = null,
+    DateOnly? FromDate = null,
+    DateOnly? ToDate = null,
+    string? Sort = "businessDate",
+    bool Descending = true,
+    int Page = 1,
+    int PageSize = 25);
+
+public sealed record JournalEntryPage(
+    IReadOnlyList<JournalEntryDto> Items,
+    long Total,
+    int Page,
+    int PageSize);
+
+public sealed record CustomerInvoiceQuery(
+    string? Search = null,
+    CustomerInvoiceState? State = null,
+    Guid? CustomerId = null,
+    DateOnly? FromDate = null,
+    DateOnly? ToDate = null,
+    string? Sort = "invoiceDate",
+    bool Descending = true,
+    int Page = 1,
+    int PageSize = 25);
+
+public sealed record CustomerInvoicePage(
+    IReadOnlyList<CustomerInvoiceDto> Items,
+    long Total,
+    int Page,
+    int PageSize);
+
+public sealed record SupplierBillQuery(
+    string? Search = null,
+    SupplierBillState? State = null,
+    Guid? SupplierId = null,
+    DateOnly? FromDate = null,
+    DateOnly? ToDate = null,
+    string? Sort = "billDate",
+    bool Descending = true,
+    int Page = 1,
+    int PageSize = 25);
+
+public sealed record SupplierBillPage(
+    IReadOnlyList<SupplierBillDto> Items,
+    long Total,
+    int Page,
+    int PageSize);
+
+public sealed record PaymentQuery(
+    string? Search = null,
+    PaymentState? State = null,
+    PaymentDirection? Direction = null,
+    Guid? PartyId = null,
+    DateOnly? FromDate = null,
+    DateOnly? ToDate = null,
+    string? Sort = "paymentDate",
+    bool Descending = true,
+    int Page = 1,
+    int PageSize = 25);
+
+public sealed record PaymentPage(
+    IReadOnlyList<PaymentDto> Items,
+    long Total,
+    int Page,
+    int PageSize);
+
+public sealed record BudgetPlanQuery(
+    string? Search = null,
+    BudgetPlanState? State = null,
+    Guid? FiscalPeriodId = null,
+    string? Sort = "updatedAt",
+    bool Descending = true,
+    int Page = 1,
+    int PageSize = 25);
+
+public sealed record BudgetPlanPage(
+    IReadOnlyList<BudgetPlanDto> Items,
+    long Total,
+    int Page,
+    int PageSize);
+
 public sealed class AccountingValidationException(IReadOnlyDictionary<string, string[]> errors) : Exception("Accounting validation failed.") { public IReadOnlyDictionary<string, string[]> Errors { get; } = errors; }
 public sealed class AccountingConcurrencyException() : Exception("Accounting configuration changed concurrently.");

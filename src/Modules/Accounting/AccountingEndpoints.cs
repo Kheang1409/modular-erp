@@ -14,6 +14,7 @@ internal static class AccountingEndpoints
         group.MapGet("/budgets", (IBudgetService service, CancellationToken token) => Run(() => service.ListAsync(token)))
             .WithName("ListBudgets").WithSummary("List budget plans with actuals and variance")
             .RequirePermission(AccountingPermissions.BudgetRead);
+        group.MapGet("/budgets/search", (IBudgetService service, [AsParameters] BudgetPlanQuery query, CancellationToken token) => Run(() => service.SearchAsync(query, token))).RequirePermission(AccountingPermissions.BudgetRead);
         group.MapGet("/budgets/{id:guid}", async (Guid id, IBudgetService service, CancellationToken token) =>
                 await service.GetAsync(id, token) is { } plan ? Results.Ok(plan) : Results.NotFound())
             .WithName("GetBudget").WithSummary("Get a budget plan with current posted actuals")
@@ -40,6 +41,7 @@ internal static class AccountingEndpoints
         group.MapPost("/reconciliations", (CreateBankReconciliationRequest request, IFinancialControlsService service, CancellationToken token) => Run(() => service.CreateReconciliationAsync(request, token), true)).RequirePermission(AccountingPermissions.Reconcile);
         group.MapPost("/reconciliations/{id:guid}/finalize", (Guid id, AccountingActionRequest request, IFinancialControlsService service, CancellationToken token) => Run(() => service.FinalizeReconciliationAsync(id, request, token))).RequirePermission(AccountingPermissions.Reconcile);
         group.MapGet("/payments", (IPaymentService service, CancellationToken token) => Run(() => service.ListAsync(token))).RequirePermission(AccountingPermissions.PaymentRead);
+        group.MapGet("/payments/search", (IPaymentService service, [AsParameters] PaymentQuery query, CancellationToken token) => Run(() => service.SearchAsync(query, token))).RequirePermission(AccountingPermissions.PaymentRead);
         group.MapGet("/payments/{id:guid}", (Guid id, IPaymentService service, CancellationToken token) => Run(() => service.GetAsync(id, token))).RequirePermission(AccountingPermissions.PaymentRead);
         group.MapPost("/payments", (CreatePaymentRequest request, IPaymentService service, CancellationToken token) => Run(() => service.CreateAsync(request, token), true)).RequirePermission(AccountingPermissions.PaymentManage);
         group.MapPost("/payments/{id:guid}/post", (Guid id, PostPaymentRequest request, IPaymentService service, CancellationToken token) => Run(() => service.PostAsync(id, request, token))).RequirePermission(AccountingPermissions.PaymentPost);
@@ -64,16 +66,19 @@ internal static class AccountingEndpoints
             .WithDescription("Acknowledges provider callbacks without trusting their contents; transaction status is verified server-to-server.")
             .AllowAnonymous();
         group.MapGet("/bills", (ISupplierBillService service, CancellationToken token) => Run(() => service.ListAsync(token))).RequirePermission(AccountingPermissions.BillRead);
+        group.MapGet("/bills/search", (ISupplierBillService service, [AsParameters] SupplierBillQuery query, CancellationToken token) => Run(() => service.SearchAsync(query, token))).RequirePermission(AccountingPermissions.BillRead);
         group.MapGet("/bills/{id:guid}", (Guid id, ISupplierBillService service, CancellationToken token) => Run(() => service.GetAsync(id, token))).RequirePermission(AccountingPermissions.BillRead);
         group.MapPost("/bills/from-purchase-order", (CreateSupplierBillRequest request, ISupplierBillService service, CancellationToken token) => Run(() => service.CreateFromPurchaseOrderAsync(request, token), true)).RequirePermission(AccountingPermissions.BillManage);
         group.MapPost("/bills/{id:guid}/post", (Guid id, PostSupplierBillRequest request, ISupplierBillService service, CancellationToken token) => Run(() => service.PostAsync(id, request, token))).RequirePermission(AccountingPermissions.BillPost);
         group.MapPost("/bills/{id:guid}/cancel", (Guid id, AccountingActionRequest request, ISupplierBillService service, CancellationToken token) => Run(() => service.CancelAsync(id, request, token))).RequirePermission(AccountingPermissions.BillManage);
         group.MapGet("/invoices", (ICustomerInvoiceService service, CancellationToken token) => Run(() => service.ListAsync(token))).RequirePermission(AccountingPermissions.InvoiceRead);
+        group.MapGet("/invoices/search", (ICustomerInvoiceService service, [AsParameters] CustomerInvoiceQuery query, CancellationToken token) => Run(() => service.SearchAsync(query, token))).RequirePermission(AccountingPermissions.InvoiceRead);
         group.MapGet("/invoices/{id:guid}", (Guid id, ICustomerInvoiceService service, CancellationToken token) => Run(() => service.GetAsync(id, token))).RequirePermission(AccountingPermissions.InvoiceRead);
         group.MapPost("/invoices/from-sales-order", (CreateCustomerInvoiceRequest request, ICustomerInvoiceService service, CancellationToken token) => Run(() => service.CreateFromSalesOrderAsync(request, token), true)).RequirePermission(AccountingPermissions.InvoiceManage);
         group.MapPost("/invoices/{id:guid}/post", (Guid id, PostCustomerInvoiceRequest request, ICustomerInvoiceService service, CancellationToken token) => Run(() => service.PostAsync(id, request, token))).RequirePermission(AccountingPermissions.InvoicePost);
         group.MapPost("/invoices/{id:guid}/cancel", (Guid id, AccountingActionRequest request, ICustomerInvoiceService service, CancellationToken token) => Run(() => service.CancelAsync(id, request, token))).RequirePermission(AccountingPermissions.InvoiceManage);
-        group.MapGet("/entries", (IGeneralLedgerService service, CancellationToken token) => Run(() => service.ListAsync(token))).RequirePermission(AccountingPermissions.Read);
+        group.MapGet("/entries", (IGeneralLedgerService service, int page = 1, int pageSize = 25, CancellationToken token = default) => Run(() => service.ListAsync(page, pageSize, token))).RequirePermission(AccountingPermissions.Read);
+        group.MapGet("/entries/search", (IGeneralLedgerService service, [AsParameters] JournalEntryQuery query, CancellationToken token) => Run(() => service.SearchAsync(query, token))).RequirePermission(AccountingPermissions.Read);
         group.MapGet("/entries/{id:guid}", (Guid id, IGeneralLedgerService service, CancellationToken token) => Run(() => service.GetAsync(id, token))).RequirePermission(AccountingPermissions.Read);
         group.MapPost("/entries", (JournalEntryRequest request, IGeneralLedgerService service, CancellationToken token) => Run(() => service.CreateAsync(request, token), true)).RequirePermission(AccountingPermissions.Post);
         group.MapPost("/entries/{id:guid}/post", (Guid id, PostJournalEntryRequest request, IGeneralLedgerService service, CancellationToken token) => Run(() => service.PostAsync(id, request, token))).RequirePermission(AccountingPermissions.Post);

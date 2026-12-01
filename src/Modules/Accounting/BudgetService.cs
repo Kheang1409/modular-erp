@@ -1,16 +1,21 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Erp.Abstractions.Auditing;
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Currencies;
 using Erp.Abstractions.Persistence;
+using Erp.Abstractions.Observability;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Npgsql;
+using OpenTelemetry.Trace;
 
 namespace Erp.Modules.Accounting;
 
 public interface IBudgetService
 {
     Task<IReadOnlyList<BudgetPlanDto>> ListAsync(CancellationToken cancellationToken);
+    Task<BudgetPlanPage> SearchAsync(BudgetPlanQuery query, CancellationToken cancellationToken);
     Task<BudgetPlanDto?> GetAsync(Guid id, CancellationToken cancellationToken);
     Task<BudgetPlanDto> CreateAsync(BudgetPlanRequest request, CancellationToken cancellationToken);
     Task<BudgetPlanDto> UpdateAsync(Guid id, BudgetPlanRequest request, CancellationToken cancellationToken);
@@ -24,7 +29,8 @@ public sealed class BudgetService(
     ICurrencyConfigurationService currencies,
     IClock clock,
     IAuditLogWriter audit,
-    IBusinessTransactionCoordinator transactions) : IBudgetService
+    IBusinessTransactionCoordinator transactions,
+    ILogger<BudgetService> logger) : IBudgetService
 {
     public async Task<IReadOnlyList<BudgetPlanDto>> ListAsync(CancellationToken cancellationToken)
     {
@@ -36,172 +42,279 @@ public sealed class BudgetService(
         var accountIds = plans.SelectMany(x => x.Lines).Select(x => x.AccountId).Distinct().ToArray();
         var accounts = await database.Accounts.AsNoTracking().Where(x => accountIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, cancellationToken);
-        var actuals = await ActualsAsync(plans.Select(x => periods[x.FiscalPeriodId]).DistinctBy(x => x.Id).ToArray(),
+        var actuals = await ActualsAsync(database, plans.Select(x => periods[x.FiscalPeriodId]).DistinctBy(x => x.Id).ToArray(),
             accountIds, cancellationToken);
         return plans.Select(plan => Dto(plan, periods[plan.FiscalPeriodId], accounts, actuals)).ToArray();
+    }
+
+    public async Task<BudgetPlanPage> SearchAsync(BudgetPlanQuery query, CancellationToken cancellationToken)
+    {
+        var q = database.BudgetPlans.AsNoTracking();
+
+        if (!string.IsNullOrWhiteSpace(query.Search))
+        {
+            var search = query.Search.Trim();
+            q = q.Where(x => x.Name.Contains(search));
+        }
+
+        if (query.State.HasValue)
+            q = q.Where(x => x.State == query.State.Value);
+
+        if (query.FiscalPeriodId.HasValue)
+            q = q.Where(x => x.FiscalPeriodId == query.FiscalPeriodId.Value);
+
+        var total = await q.LongCountAsync(cancellationToken);
+
+        var sort = query.Sort?.ToLowerInvariant() ?? "updatedAt";
+        var descending = query.Descending;
+        q = (sort, descending) switch
+        {
+            ("updatedAt", true) => q.OrderByDescending(x => x.UpdatedAtUtc),
+            ("updatedAt", false) => q.OrderBy(x => x.UpdatedAtUtc),
+            ("name", true) => q.OrderByDescending(x => x.Name),
+            ("name", false) => q.OrderBy(x => x.Name),
+            ("createdAt", true) => q.OrderByDescending(x => x.CreatedAtUtc),
+            ("createdAt", false) => q.OrderBy(x => x.CreatedAtUtc),
+            _ => q.OrderByDescending(x => x.UpdatedAtUtc)
+        };
+
+        var page = Math.Max(1, query.Page);
+        var pageSize = Math.Clamp(query.PageSize, 1, 100);
+
+        // Apply Include after sorting/pagination to preserve IIncludableQueryable
+        var plans = await q.Include(x => x.Lines).Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(cancellationToken);
+
+        // Load related data for DTO conversion
+        var periodIds = plans.Select(x => x.FiscalPeriodId).Distinct().ToArray();
+        var periods = await database.FiscalPeriods.AsNoTracking()
+            .Where(x => periodIds.Contains(x.Id))
+            .ToDictionaryAsync(x => x.Id, cancellationToken);
+        var accountIds = plans.SelectMany(x => x.Lines).Select(x => x.AccountId).Distinct().ToArray();
+        var accounts = await database.Accounts.AsNoTracking().Where(x => accountIds.Contains(x.Id))
+            .ToDictionaryAsync(x => x.Id, cancellationToken);
+        var actuals = await ActualsAsync(database, periods.Values.DistinctBy(x => x.Id).ToArray(),
+            accountIds, cancellationToken);
+
+        var items = plans.Select(plan => Dto(plan, periods[plan.FiscalPeriodId], accounts, actuals)).ToList();
+
+        return new BudgetPlanPage(items, total, page, pageSize);
     }
 
     public async Task<BudgetPlanDto?> GetAsync(Guid id, CancellationToken cancellationToken)
     {
         var plan = await database.BudgetPlans.AsNoTracking().Include(x => x.Lines)
             .SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
-        return plan is null ? null : await ToDtoAsync(plan, cancellationToken);
+        return plan is null ? null : await ToDtoAsync(database, plan, cancellationToken);
     }
 
     public async Task<BudgetPlanDto> CreateAsync(BudgetPlanRequest request, CancellationToken cancellationToken)
     {
-        Validate(request);
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var period = await PeriodAsync(request.FiscalPeriodId, cancellationToken);
-        var accountIds = request.Lines.Select(x => x.AccountId).Distinct().ToArray();
-        var accounts = await database.Accounts.AsNoTracking()
-            .Where(x => accountIds.Contains(x.Id) && x.IsActive && (x.Type == AccountType.Expense || x.Type == AccountType.Revenue))
-            .ToListAsync(cancellationToken);
-        if (accounts.Count != accountIds.Length) throw Error("lines", "Budget lines must use active revenue or expense accounts in this company.");
-        var currency = await currencies.GetAsync(cancellationToken);
-        var now = clock.UtcNow;
-        var planId = Guid.NewGuid();
-        var plan = new BudgetPlan
+        using var activity = ActivitySources.Accounting.StartActivity("accounting.budget.create", ActivityKind.Internal);
+        try
         {
-            Id = planId,
-            TenantId = TenantId(),
-            CompanyId = CompanyId(),
-            FiscalPeriodId = period.Id,
-            Name = request.Name.Trim(),
-            State = BudgetPlanState.Draft,
-            CurrencyCode = currency.BaseCurrencyCode,
-            CreatedAtUtc = now,
-            UpdatedAtUtc = now,
-            ConcurrencyStamp = Stamp(),
-            Lines = request.Lines.Select(line => new BudgetPlanLine
+            Validate(request);
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<AccountingDbContext>();
+            var period = await PeriodAsync(txDb, request.FiscalPeriodId, cancellationToken);
+            var accountIds = request.Lines.Select(x => x.AccountId).Distinct().ToArray();
+            var accounts = await txDb.Accounts.AsNoTracking()
+                .Where(x => accountIds.Contains(x.Id) && x.IsActive && (x.Type == AccountType.Expense || x.Type == AccountType.Revenue))
+                .ToListAsync(cancellationToken);
+            if (accounts.Count != accountIds.Length) throw Error("lines", "Budget lines must use active revenue or expense accounts in this company.");
+            var currency = await currencies.GetAsync(cancellationToken);
+            var now = clock.UtcNow;
+            var planId = Guid.NewGuid();
+            var plan = new BudgetPlan
             {
-                Id = Guid.NewGuid(),
+                Id = planId,
                 TenantId = TenantId(),
                 CompanyId = CompanyId(),
-                BudgetPlanId = planId,
-                AccountId = line.AccountId,
-                BudgetAmount = Money(line.BudgetAmount)
-            }).ToList()
-        };
-        database.BudgetPlans.Add(plan);
-        await SaveAsync(cancellationToken);
-        await AuditAsync("accounting.budget.created", plan, cancellationToken);
-        var result = Dto(plan, period, accounts.ToDictionary(x => x.Id), new Dictionary<(Guid Period, Guid Account), decimal>());
-        await transaction.CommitAsync(cancellationToken);
-        return result;
+                FiscalPeriodId = period.Id,
+                Name = request.Name.Trim(),
+                State = BudgetPlanState.Draft,
+                CurrencyCode = currency.BaseCurrencyCode,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+                ConcurrencyStamp = Stamp(),
+                Lines = request.Lines.Select(line => new BudgetPlanLine
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = TenantId(),
+                    CompanyId = CompanyId(),
+                    BudgetPlanId = planId,
+                    AccountId = line.AccountId,
+                    BudgetAmount = Money(line.BudgetAmount)
+                }).ToList()
+            };
+            txDb.BudgetPlans.Add(plan);
+            await SaveAsync(txDb, cancellationToken);
+            await AuditAsync("accounting.budget.created", plan, cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", TenantId().ToString());
+            activity?.SetTag("erp.company_id", CompanyId().ToString());
+            activity?.SetTag("erp.budget_id", plan.Id.ToString());
+            activity?.SetTag("erp.fiscal_period_id", period.Id.ToString());
+            activity?.SetTag("erp.line_count", plan.Lines.Count);
+
+            AccountingLog.BudgetCreated(logger, plan.Id, period.StartsOn.Year);
+            var result = Dto(plan, period, accounts.ToDictionary(x => x.Id), new Dictionary<(Guid Period, Guid Account), decimal>());
+            await transaction.CommitAsync(cancellationToken);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
+        }
     }
 
     public async Task<BudgetPlanDto> UpdateAsync(Guid id, BudgetPlanRequest request, CancellationToken cancellationToken)
     {
-        Validate(request);
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var plan = await database.BudgetPlans.Include(x => x.Lines).SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
-            ?? throw new KeyNotFoundException();
-        CheckStamp(plan, request.ConcurrencyStamp);
-        if (plan.State != BudgetPlanState.Draft) throw Error("state", "Only draft budget plans can be edited.");
-        var period = await PeriodAsync(request.FiscalPeriodId, cancellationToken);
-        var accountIds = request.Lines.Select(x => x.AccountId).Distinct().ToArray();
-        var accounts = await database.Accounts.AsNoTracking()
-            .Where(x => accountIds.Contains(x.Id) && x.IsActive && (x.Type == AccountType.Expense || x.Type == AccountType.Revenue))
-            .ToListAsync(cancellationToken);
-        if (accounts.Count != accountIds.Length) throw Error("lines", "Budget lines must use active revenue or expense accounts in this company.");
-        var existingLines = plan.Lines.ToDictionary(x => x.AccountId);
-        var requestedAccountIds = request.Lines.Select(x => x.AccountId).ToHashSet();
-        var removedLines = plan.Lines.Where(x => !requestedAccountIds.Contains(x.AccountId)).ToArray();
-        database.BudgetPlanLines.RemoveRange(removedLines);
-        plan.Lines.RemoveAll(x => !requestedAccountIds.Contains(x.AccountId));
-        plan.FiscalPeriodId = period.Id;
-        plan.Name = request.Name.Trim();
-        foreach (var requestLine in request.Lines)
+        using var activity = ActivitySources.Accounting.StartActivity("accounting.budget.update", ActivityKind.Internal);
+        try
         {
-            if (existingLines.TryGetValue(requestLine.AccountId, out var existingLine))
+            Validate(request);
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<AccountingDbContext>();
+            var plan = await txDb.BudgetPlans.Include(x => x.Lines).SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+                ?? throw new KeyNotFoundException();
+            CheckStamp(plan, request.ConcurrencyStamp);
+            if (plan.State != BudgetPlanState.Draft) throw Error("state", "Only draft budget plans can be edited.");
+            var period = await PeriodAsync(txDb, request.FiscalPeriodId, cancellationToken);
+            var accountIds = request.Lines.Select(x => x.AccountId).Distinct().ToArray();
+            var accounts = await txDb.Accounts.AsNoTracking()
+                .Where(x => accountIds.Contains(x.Id) && x.IsActive && (x.Type == AccountType.Expense || x.Type == AccountType.Revenue))
+                .ToListAsync(cancellationToken);
+            if (accounts.Count != accountIds.Length) throw Error("lines", "Budget lines must use active revenue or expense accounts in this company.");
+            var existingLines = plan.Lines.ToDictionary(x => x.AccountId);
+            var requestedAccountIds = request.Lines.Select(x => x.AccountId).ToHashSet();
+            var removedLines = plan.Lines.Where(x => !requestedAccountIds.Contains(x.AccountId)).ToArray();
+            txDb.BudgetPlanLines.RemoveRange(removedLines);
+            plan.Lines.RemoveAll(x => !requestedAccountIds.Contains(x.AccountId));
+            plan.FiscalPeriodId = period.Id;
+            plan.Name = request.Name.Trim();
+            foreach (var requestLine in request.Lines)
             {
-                existingLine.BudgetAmount = Money(requestLine.BudgetAmount);
-                continue;
+                if (existingLines.TryGetValue(requestLine.AccountId, out var existingLine))
+                {
+                    existingLine.BudgetAmount = Money(requestLine.BudgetAmount);
+                    continue;
+                }
+                var line = new BudgetPlanLine
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = plan.TenantId,
+                    CompanyId = plan.CompanyId,
+                    BudgetPlanId = plan.Id,
+                    AccountId = requestLine.AccountId,
+                    BudgetAmount = Money(requestLine.BudgetAmount)
+                };
+                plan.Lines.Add(line);
+                txDb.BudgetPlanLines.Add(line);
             }
-            var line = new BudgetPlanLine
-            {
-                Id = Guid.NewGuid(),
-                TenantId = plan.TenantId,
-                CompanyId = plan.CompanyId,
-                BudgetPlanId = plan.Id,
-                AccountId = requestLine.AccountId,
-                BudgetAmount = Money(requestLine.BudgetAmount)
-            };
-            plan.Lines.Add(line);
-            database.BudgetPlanLines.Add(line);
+            plan.UpdatedAtUtc = clock.UtcNow;
+            plan.ConcurrencyStamp = Stamp();
+            await SaveAsync(txDb, cancellationToken);
+            await AuditAsync("accounting.budget.updated", plan, cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", TenantId().ToString());
+            activity?.SetTag("erp.company_id", CompanyId().ToString());
+            activity?.SetTag("erp.budget_id", plan.Id.ToString());
+            activity?.SetTag("erp.fiscal_period_id", period.Id.ToString());
+            activity?.SetTag("erp.line_count", plan.Lines.Count);
+
+            AccountingLog.BudgetUpdated(logger, plan.Id, GetCurrentUserId());
+            var actuals = await ActualsAsync(txDb, [period], accountIds, cancellationToken);
+            var result = Dto(plan, period, accounts.ToDictionary(x => x.Id), actuals);
+            await transaction.CommitAsync(cancellationToken);
+            return result;
         }
-        plan.UpdatedAtUtc = clock.UtcNow;
-        plan.ConcurrencyStamp = Stamp();
-        await SaveAsync(cancellationToken);
-        await AuditAsync("accounting.budget.updated", plan, cancellationToken);
-        var actuals = await ActualsAsync([period], accountIds, cancellationToken);
-        var result = Dto(plan, period, accounts.ToDictionary(x => x.Id), actuals);
-        await transaction.CommitAsync(cancellationToken);
-        return result;
+        catch (Exception ex)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
+        }
     }
 
     public async Task<BudgetPlanDto> ApproveAsync(Guid id, AccountingActionRequest request, CancellationToken cancellationToken)
     {
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var plan = await database.BudgetPlans.Include(x => x.Lines).SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
-            ?? throw new KeyNotFoundException();
-        CheckStamp(plan, request.ConcurrencyStamp);
-        if (plan.State == BudgetPlanState.Approved)
+        using var activity = ActivitySources.Accounting.StartActivity("accounting.budget.approve", ActivityKind.Internal);
+        try
         {
-            var replay = await ToDtoAsync(plan, cancellationToken);
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<AccountingDbContext>();
+            var plan = await txDb.BudgetPlans.Include(x => x.Lines).SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+                ?? throw new KeyNotFoundException();
+            CheckStamp(plan, request.ConcurrencyStamp);
+            if (plan.State == BudgetPlanState.Approved)
+            {
+                var replay = await ToDtoAsync(txDb, plan, cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return replay;
+            }
+            if (plan.Lines.Count == 0) throw Error("lines", "A budget must contain at least one line before approval.");
+            var superseded = await txDb.BudgetPlans.SingleOrDefaultAsync(
+                x => x.FiscalPeriodId == plan.FiscalPeriodId && x.State == BudgetPlanState.Approved,
+                cancellationToken);
+            if (superseded is not null)
+            {
+                superseded.State = BudgetPlanState.Superseded;
+                superseded.UpdatedAtUtc = clock.UtcNow;
+                superseded.ConcurrencyStamp = Stamp();
+                await AuditAsync("accounting.budget.superseded", superseded, cancellationToken);
+            }
+            plan.State = BudgetPlanState.Approved;
+            plan.ApprovedAtUtc = clock.UtcNow;
+            plan.UpdatedAtUtc = clock.UtcNow;
+            plan.ConcurrencyStamp = Stamp();
+            await SaveAsync(txDb, cancellationToken);
+            await AuditAsync("accounting.budget.approved", plan, cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", TenantId().ToString());
+            activity?.SetTag("erp.company_id", CompanyId().ToString());
+            activity?.SetTag("erp.budget_id", plan.Id.ToString());
+            activity?.SetTag("erp.fiscal_period_id", plan.FiscalPeriodId.ToString());
+
+            AccountingLog.BudgetUpdated(logger, plan.Id, GetCurrentUserId()); // Log approval as an update
+            var result = await ToDtoAsync(txDb, plan, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            return replay;
+            return result;
         }
-        if (plan.Lines.Count == 0) throw Error("lines", "A budget must contain at least one line before approval.");
-        var superseded = await database.BudgetPlans.SingleOrDefaultAsync(
-            x => x.FiscalPeriodId == plan.FiscalPeriodId && x.State == BudgetPlanState.Approved,
-            cancellationToken);
-        if (superseded is not null)
+        catch (Exception ex)
         {
-            superseded.State = BudgetPlanState.Superseded;
-            superseded.UpdatedAtUtc = clock.UtcNow;
-            superseded.ConcurrencyStamp = Stamp();
-            await AuditAsync("accounting.budget.superseded", superseded, cancellationToken);
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
         }
-        plan.State = BudgetPlanState.Approved;
-        plan.ApprovedAtUtc = clock.UtcNow;
-        plan.UpdatedAtUtc = clock.UtcNow;
-        plan.ConcurrencyStamp = Stamp();
-        await SaveAsync(cancellationToken);
-        await AuditAsync("accounting.budget.approved", plan, cancellationToken);
-        var result = await ToDtoAsync(plan, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return result;
     }
 
-    private async Task<BudgetPlanDto> ToDtoAsync(BudgetPlan plan, CancellationToken cancellationToken)
+    private static async Task<BudgetPlanDto> ToDtoAsync(AccountingDbContext txDb, BudgetPlan plan, CancellationToken cancellationToken)
     {
-        var period = await PeriodAsync(plan.FiscalPeriodId, cancellationToken);
+        var period = await PeriodAsync(txDb, plan.FiscalPeriodId, cancellationToken);
         var accountIds = plan.Lines.Select(x => x.AccountId).ToArray();
-        var accounts = await database.Accounts.AsNoTracking().Where(x => accountIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, cancellationToken);
-        var actuals = await ActualsAsync([period], accountIds, cancellationToken);
+        var accounts = await txDb.Accounts.AsNoTracking().Where(x => accountIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, cancellationToken);
+        var actuals = await ActualsAsync(txDb, [period], accountIds, cancellationToken);
         return Dto(plan, period, accounts, actuals);
     }
 
-    private async Task<FiscalPeriod> PeriodAsync(Guid id, CancellationToken cancellationToken) =>
-        await database.FiscalPeriods.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+    private static async Task<FiscalPeriod> PeriodAsync(AccountingDbContext txDb, Guid id, CancellationToken cancellationToken) =>
+        await txDb.FiscalPeriods.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
             ?? throw Error("fiscalPeriodId", "The fiscal period must belong to this company.");
 
-    private async Task<Dictionary<(Guid Period, Guid Account), decimal>> ActualsAsync(
+    private static async Task<Dictionary<(Guid Period, Guid Account), decimal>> ActualsAsync(
+        AccountingDbContext txDb,
         FiscalPeriod[] periods, Guid[] accountIds, CancellationToken cancellationToken)
     {
         if (periods.Length == 0 || accountIds.Length == 0) return [];
         var start = periods.Min(x => x.StartsOn);
         var end = periods.Max(x => x.EndsOn);
-        var rows = await database.JournalEntryLines.AsNoTracking()
+        var rows = await txDb.JournalEntryLines.AsNoTracking()
             .Where(line => accountIds.Contains(line.AccountId))
-            .Join(database.JournalEntries.AsNoTracking().Where(entry =>
+            .Join(txDb.JournalEntries.AsNoTracking().Where(entry =>
                     entry.State == JournalEntryState.Posted && entry.BusinessDate >= start && entry.BusinessDate <= end),
                 line => line.JournalEntryId, entry => entry.Id,
                 (line, entry) => new { line.AccountId, entry.BusinessDate, line.BaseDebit, line.BaseCredit })
             .ToListAsync(cancellationToken);
-        var normalBalances = await database.Accounts.AsNoTracking().Where(x => accountIds.Contains(x.Id))
+        var normalBalances = await txDb.Accounts.AsNoTracking().Where(x => accountIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.NormalBalance, cancellationToken);
         var result = new Dictionary<(Guid Period, Guid Account), decimal>();
         foreach (var period in periods)
@@ -234,9 +347,9 @@ public sealed class BudgetService(
             plan.ConcurrencyStamp, lines);
     }
 
-    private async Task SaveAsync(CancellationToken cancellationToken)
+    private static async Task SaveAsync(AccountingDbContext txDb, CancellationToken cancellationToken)
     {
-        try { await database.SaveChangesAsync(cancellationToken); }
+        try { await txDb.SaveChangesAsync(cancellationToken); }
         catch (DbUpdateConcurrencyException) { throw new BudgetConcurrencyException(); }
         catch (DbUpdateException exception) when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
         {
@@ -272,4 +385,6 @@ public sealed class BudgetService(
     private static string Stamp() => Guid.NewGuid().ToString("N");
     private static BudgetValidationException Error(string key, string message) =>
         new(new Dictionary<string, string[]> { [key] = [message] });
+
+    private static Guid GetCurrentUserId() => Guid.Empty; // Would need IHttpContextAccessor or claims principal
 }

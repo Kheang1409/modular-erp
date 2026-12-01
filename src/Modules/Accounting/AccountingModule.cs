@@ -17,9 +17,19 @@ public sealed class AccountingModule : IErpModule
     public Assembly ComponentAssembly => typeof(AccountingModule).Assembly;
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration)
     {
-        services.AddDbContext<AccountingDbContext>((provider, options) => options.UseNpgsql(
-            provider.GetRequiredService<IRelationalDatabaseSession>().Connection,
-            postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "accounting")));
+        var connectionString = configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+        services.AddDbContextPool<AccountingDbContext>((provider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "accounting"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        services.AddPooledDbContextFactory<AccountingDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "accounting"));
+            options.EnableSensitiveDataLogging(false);
+        });
         services.AddScoped<IAccountingConfigurationService, AccountingConfigurationService>();
         services.AddScoped<IGeneralLedgerService, GeneralLedgerService>();
         services.AddScoped<IPayrollJournalPoster, PayrollJournalPoster>();

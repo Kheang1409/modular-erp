@@ -1,107 +1,214 @@
 @page "/accounting/bills"
 @attribute [Authorize(Policy = AccountingPermissions.BillRead)]
+@using System.Net.Http.Json
+@using Erp.Modules.Accounting
 @inject HttpClient Http
+@inject NavigationManager Navigation
 
 <PageTitle>Supplier bills</PageTitle>
-<article class="card contacts-card">
+<article class="card contacts-card module-workspace">
     <p class="eyebrow">Accounts payable</p>
     <h1>Supplier bills</h1>
     <p>Create bills from confirmed purchase orders. Commercial details and totals are copied from the server-side order snapshot.</p>
-    @if (_loading) { <p role="status">Loading supplier bills...</p> }
-    else if (_loadError is not null) { <div class="notice notice-error" role="alert">@_loadError <button type="button" @onclick="Load">Try again</button></div> }
-    else
-    {
-        <AuthorizeView Policy="@AccountingPermissions.BillManage" Context="billAuth">
-            <section>
-                <h2>Bill a purchase order</h2>
+
+    @if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+
+    <AuthorizeView Policy="@AccountingPermissions.BillManage" Context="billAuth">
+        <Authorized>
+            <section class="module-panel master-data-import" aria-labelledby="bill-create-heading">
+                <div class="section-heading"><div><p class="eyebrow">Bill a purchase order</p><h2 id="bill-create-heading">Create draft</h2></div></div>
                 <EditForm Model="_create" OnValidSubmit="Create" FormName="supplier-bill" Context="billForm">
                     <DataAnnotationsValidator /><ValidationSummary />
-                    <div class="content-grid">
+                    <div class="form-grid">
                         <label>Purchase order ID <InputText @bind-Value="_create.PurchaseOrderId" /></label>
                         <label>Supplier invoice reference <InputText @bind-Value="_create.SupplierReference" /></label>
                         <label>Bill date <InputDate @bind-Value="_create.BillDate" /></label>
                         <label>Due date <InputDate @bind-Value="_create.DueDate" /></label>
                     </div>
-                    <button disabled="@_saving">Create draft</button>
+                    <button type="submit" disabled="@_saving">@(_saving ? "Creating..." : "Create draft")</button>
                 </EditForm>
             </section>
-        </AuthorizeView>
-        @if (_selected is not null)
-        {
-            <AuthorizeView Policy="@AccountingPermissions.BillPost" Context="postingAuth">
-                <section aria-labelledby="bill-posting-heading">
+        </Authorized>
+    </AuthorizeView>
+
+    @if (_selected is not null)
+    {
+        <AuthorizeView Policy="@AccountingPermissions.BillPost" Context="postingAuth">
+            <Authorized>
+                <section class="module-panel" aria-labelledby="bill-posting-heading">
                     <h2 id="bill-posting-heading" tabindex="-1" @ref="_postingHeading">Post bill @_selected.Number</h2>
                     <p>Choose the accounts explicitly. These choices apply only to this bill.</p>
                     <EditForm Model="_posting" OnValidSubmit="PostSelected" FormName="post-supplier-bill" Context="postingForm">
-                        <div class="content-grid">
+                        <div class="form-grid">
                             <label>Posting journal <InputSelect @bind-Value="_posting.JournalId"><option value="@Guid.Empty">Select a journal</option>@foreach (var journal in _journals.Where(x => x.IsActive)) { <option @key="journal.Id" value="@journal.Id">@journal.Code - @journal.Name</option> }</InputSelect></label>
                             <label>Payable account <InputSelect @bind-Value="_posting.PayableAccountId"><option value="@Guid.Empty">Select a payable account</option>@foreach (var account in EligibleAccounts(AccountType.Liability)) { <option @key="account.Id" value="@account.Id">@account.Code - @account.Name</option> }</InputSelect></label>
                             <label>Expense account <InputSelect @bind-Value="_posting.ExpenseAccountId"><option value="@Guid.Empty">Select an expense account</option>@foreach (var account in EligibleAccounts(AccountType.Expense)) { <option @key="account.Id" value="@account.Id">@account.Code - @account.Name</option> }</InputSelect></label>
                             <label>Input tax account <InputSelect @bind-Value="_posting.TaxAccountId"><option value="">@(_selected.TaxTotal > 0 ? "Select a recoverable tax account" : "Not required for an untaxed bill")</option>@foreach (var account in EligibleAccounts(AccountType.Asset)) { <option @key="account.Id" value="@account.Id">@account.Code - @account.Name</option> }</InputSelect></label>
                         </div>
-                        <div class="action-bar"><button disabled="@_saving">Post bill</button><button type="button" class="button-secondary" disabled="@_saving" @onclick="DismissPosting">Cancel posting</button></div>
+                        <div class="action-bar"><button type="submit" disabled="@_saving">@(_saving ? "Posting..." : "Post bill")</button><button type="button" class="button button-secondary" disabled="@_saving" @onclick="DismissPosting">Cancel posting</button></div>
                     </EditForm>
                 </section>
-            </AuthorizeView>
-        }
-        @if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
-        @if (_message is not null) { <div class="notice notice-success" role="status">@_message</div> }
-        <h2>Payables</h2>
-        @if (_bills.Count == 0) { <p>No supplier bills yet.</p> }
-        else
-        {
-            <div class="table-scroll" tabindex="0" role="region" aria-label="Payables">
-                <table><caption>Payables</caption>
-                    <thead><tr><th scope="col">Bill</th><th scope="col">Supplier</th><th scope="col">Due</th><th scope="col">Total</th><th scope="col">Outstanding</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
-                    <tbody>@foreach (var bill in _bills)
-                    {
-                        <tr @key="bill.Id"><td>@bill.Number<br /><small>@bill.SupplierReference · @bill.PurchaseOrderNumber</small></td><td>@bill.SupplierName</td><td>@bill.DueDate</td><td>@bill.Total.ToString("N2") @bill.CurrencyCode</td><td>@bill.AmountDue.ToString("N2") @bill.CurrencyCode</td><td>@bill.State</td><td>@if (bill.State == SupplierBillState.Draft)
+            </Authorized>
+        </AuthorizeView>
+    }
+
+    @if (_message is not null) { <div class="notice notice-success" role="status">@_message</div> }
+
+    <EditForm Model="this" OnSubmit="SearchAsync" FormName="bill-search" class="filter-bar">
+        <label class="filter-search"><span>Search bills</span><InputText @bind-Value="Search" placeholder="Bill number, supplier, reference, or PO" /></label>
+        <label><span>Status</span><InputSelect @bind-Value="_state"><option value="">All statuses</option><option value="Draft">Draft</option><option value="Posted">Posted</option><option value="PartiallyPaid">Partially paid</option><option value="Paid">Paid</option><option value="Cancelled">Cancelled</option></InputSelect></label>
+        <label><span>From date</span><InputDate @bind-Value="_fromDate" /></label>
+        <label><span>To date</span><InputDate @bind-Value="_toDate" /></label>
+        <label><span>Sort by</span><InputSelect @bind-Value="Sort"><option value="billDate">Bill date</option><option value="dueDate">Due date</option><option value="total">Total</option><option value="supplierName">Supplier</option><option value="createdAt">Created</option></InputSelect></label>
+        <button type="submit">Apply filters</button>
+    </EditForm>
+
+    @if (_loading) { <div class="loading-state" role="status">Loading supplier bills...</div> }
+    else if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+    else if (_page is null || _page.Items.Count == 0)
+    {
+        <div class="empty-state"><h2>No supplier bills found</h2><p>Adjust the filters or create the first bill.</p></div>
+    }
+    else
+    {
+        <div class="list-meta"><strong>@_page.Total bill@(_page.Total == 1 ? "" : "s")</strong><span>Showing @_page.Items.Count on page @_page.Page</span></div>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Payables">
+            <table class="data-table"><caption>Payables</caption>
+                <thead><tr><th scope="col">Bill</th><th scope="col">Supplier</th><th scope="col">Due</th><th scope="col">Total</th><th scope="col">Outstanding</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+                <tbody>@foreach (var bill in _page.Items)
+                {
+                    <tr @key="bill.Id"><td data-label="Bill">@bill.Number<br /><small>@bill.SupplierReference · @bill.PurchaseOrderNumber</small></td><td data-label="Supplier">@bill.SupplierName</td><td data-label="Due">@bill.DueDate.ToString("yyyy-MM-dd")</td><td data-label="Total">@bill.Total.ToString("N2") @bill.CurrencyCode</td><td data-label="Outstanding">@bill.AmountDue.ToString("N2") @bill.CurrencyCode</td><td data-label="Status"><span class="status-badge @GetStatusClass(bill.State)">@bill.State</span></td><td data-label="Actions">
+                        @if (bill.State == SupplierBillState.Draft)
                         {
-                            <AuthorizeView Policy="@AccountingPermissions.BillPost" Context="postAuth"><button disabled="@_saving" @onclick="() => SelectForPosting(bill)">Post</button></AuthorizeView>
-                            <AuthorizeView Policy="@AccountingPermissions.BillManage" Context="cancelAuth"><button class="button-secondary" disabled="@_saving" @onclick="() => Cancel(bill)">Cancel</button></AuthorizeView>
-                        }</td></tr>
-                    }</tbody>
-                </table>
-            </div>
-        }
+                            <AuthorizeView Policy="@AccountingPermissions.BillPost" Context="postAuth"><button type="button" class="button button-secondary button-small" disabled="@_busy" @onclick="() => SelectForPosting(bill)">Post</button></AuthorizeView>
+                            <AuthorizeView Policy="@AccountingPermissions.BillManage" Context="cancelAuth"><button type="button" class="button button-secondary button-small" disabled="@_busy" @onclick="() => Cancel(bill)">Cancel</button></AuthorizeView>
+                        }
+                    </td></tr>
+                }</tbody>
+            </table>
+        </div>
+        <div class="list-footer">
+            <nav aria-label="Bill pages" class="pager">
+                <a class="button button-secondary button-small @(EffectivePage <= 1 ? "is-disabled" : null)" aria-disabled="@(EffectivePage <= 1)" href="@(EffectivePage > 1 ? PageUrl(EffectivePage - 1) : null)">Previous</a>
+                <span>Page @EffectivePage of @TotalPages</span>
+                <a class="button button-secondary button-small @(EffectivePage >= TotalPages ? "is-disabled" : null)" aria-disabled="@(EffectivePage >= TotalPages)" href="@(EffectivePage < TotalPages ? PageUrl(EffectivePage + 1) : null)">Next</a>
+            </nav>
+        </div>
     }
 </article>
 
 @code {
-    private readonly List<SupplierBillDto> _bills = [];
+    [SupplyParameterFromQuery] public string? Search { get; set; }
+    [SupplyParameterFromQuery(Name = "state")] public string? StateQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "fromDate")] public DateOnly? FromDateQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "toDate")] public DateOnly? ToDateQuery { get; set; }
+    [SupplyParameterFromQuery] public string? Sort { get; set; } = "billDate";
+    [SupplyParameterFromQuery] public int Page { get; set; } = 1;
+
+    private SupplierBillPage? _page;
     private readonly List<JournalDto> _journals = [];
     private readonly List<AccountDto> _accounts = [];
     private readonly CreateForm _create = new();
     private PostingForm _posting = new();
     private SupplierBillDto? _selected;
-    private bool _loading = true, _saving, _focusPosting;
+    private bool _loading = true, _saving, _busy, _focusPosting;
     private ElementReference _postingHeading;
-    private string? _loadError, _error, _message;
-    protected override Task OnInitializedAsync() => Load();
+    private string? _error, _message;
+    private SupplierBillState? _state;
+    private DateOnly? _fromDate;
+    private DateOnly? _toDate;
+
+    private static readonly string[] AllowedSorts = ["billDate", "dueDate", "total", "supplierName", "createdAt"];
+
+    private int EffectivePage => Math.Max(1, Page);
+    private string EffectiveSort => AllowedSorts.Contains(Sort, StringComparer.OrdinalIgnoreCase) ? Sort! : "billDate";
+    private int TotalPages => Math.Max(1, (int)Math.Ceiling((_page?.Total ?? 0) / (double)(_page?.PageSize ?? 25)));
+
+    protected override async Task OnParametersSetAsync()
+    {
+        Search = string.IsNullOrWhiteSpace(Search) ? null : Search.Trim();
+        _state = Enum.TryParse<SupplierBillState>(StateQuery?.Trim(), true, out var s) ? s : null;
+        _fromDate = FromDateQuery == default ? null : FromDateQuery;
+        _toDate = ToDateQuery == default ? null : ToDateQuery;
+        Sort = EffectiveSort;
+        await LoadAsync();
+    }
+
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (_focusPosting && _selected is not null) { _focusPosting = false; await _postingHeading.FocusAsync(); }
     }
-    private async Task Load()
+
+    private async Task SearchAsync()
     {
-        _loading = true; _loadError = null;
+        var url = $"/accounting/bills?page=1&search={Uri.EscapeDataString(Search ?? string.Empty)}&state={_state}&fromDate={_fromDate:yyyy-MM-dd}&toDate={_toDate:yyyy-MM-dd}&sort={EffectiveSort}";
+        Navigation.NavigateTo(url);
+        await Task.CompletedTask;
+    }
+
+    private async Task LoadAsync()
+    {
+        _loading = true; _error = null;
         try
         {
-            _bills.Clear(); _bills.AddRange(await Http.GetFromJsonAsync<List<SupplierBillDto>>("api/v1/accounting/bills") ?? []);
+            // Load reference data
             _journals.Clear(); _journals.AddRange(await Http.GetFromJsonAsync<List<JournalDto>>("api/v1/accounting/journals") ?? []);
             _accounts.Clear(); _accounts.AddRange(await Http.GetFromJsonAsync<List<AccountDto>>("api/v1/accounting/accounts") ?? []);
+
+            // Load paged bills
+            var query = new SupplierBillQuery
+            {
+                Search = Search,
+                State = _state,
+                FromDate = _fromDate,
+                ToDate = _toDate,
+                Sort = EffectiveSort,
+                Descending = true,
+                Page = EffectivePage,
+                PageSize = 25
+            };
+            _page = await Http.GetFromJsonAsync<SupplierBillPage>($"api/v1/accounting/bills/search?{ToQueryString(query)}");
         }
-        catch (HttpRequestException) { _loadError = "Supplier bills could not be loaded."; }
-        finally { _loading = false; }
+        catch (HttpRequestException)
+        {
+            _error = "Supplier bills could not be loaded.";
+        }
+        finally
+        {
+            _loading = false;
+        }
     }
+
+    private string ToQueryString(SupplierBillQuery query)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(query.Search)) parts.Add($"search={Uri.EscapeDataString(query.Search)}");
+        if (query.State.HasValue) parts.Add($"state={query.State.Value}");
+        if (query.SupplierId.HasValue) parts.Add($"supplierId={query.SupplierId.Value}");
+        if (query.FromDate.HasValue) parts.Add($"fromDate={query.FromDate.Value:yyyy-MM-dd}");
+        if (query.ToDate.HasValue) parts.Add($"toDate={query.ToDate.Value:yyyy-MM-dd}");
+        parts.Add($"sort={query.Sort}");
+        parts.Add($"descending={query.Descending.ToString().ToLowerInvariant()}");
+        parts.Add($"page={query.Page}");
+        parts.Add($"pageSize={query.PageSize}");
+        return string.Join("&", parts);
+    }
+
     private async Task Create()
     {
         if (!Guid.TryParse(_create.PurchaseOrderId, out var orderId)) { _error = "Enter a valid purchase order ID."; return; }
         await Send(() => Http.PostAsJsonAsync("api/v1/accounting/bills/from-purchase-order", new CreateSupplierBillRequest(orderId, _create.SupplierReference, _create.BillDate, _create.DueDate, Guid.NewGuid().ToString("N"))), "Bill draft created.");
     }
+
     private IEnumerable<AccountDto> EligibleAccounts(AccountType type) => _accounts.Where(x => x.IsActive && x.AllowDirectPosting && x.Type == type);
-    private void SelectForPosting(SupplierBillDto bill) { _selected = bill; _posting = new(); _focusPosting = true; _error = null; _message = null; }
+
+    private void SelectForPosting(SupplierBillDto bill)
+    {
+        _selected = bill; _posting = new(); _focusPosting = true; _error = null; _message = null;
+    }
+
     private void DismissPosting() { _selected = null; _focusPosting = false; _error = null; }
+
     private async Task PostSelected()
     {
         if (_selected is not { } bill) return;
@@ -111,16 +218,49 @@
             (bill.TaxTotal > 0 && _posting.TaxAccountId is null) ||
             (_posting.TaxAccountId is Guid tax && !EligibleAccounts(AccountType.Asset).Any(x => x.Id == tax)))
         { _error = "Select an active journal, payable and expense accounts, and a recoverable tax account when the bill includes tax."; return; }
+        _busy = true;
         await Send(() => Http.PostAsJsonAsync($"api/v1/accounting/bills/{bill.Id}/post", new PostSupplierBillRequest(_posting.JournalId, _posting.PayableAccountId, _posting.ExpenseAccountId, _posting.TaxAccountId, bill.ConcurrencyStamp, Guid.NewGuid().ToString("N"))), $"{bill.Number} posted.");
     }
+
     private Task Cancel(SupplierBillDto bill) => Send(() => Http.PostAsJsonAsync($"api/v1/accounting/bills/{bill.Id}/cancel", new AccountingActionRequest(bill.ConcurrencyStamp)), $"{bill.Number} cancelled.");
+
     private async Task Send(Func<Task<HttpResponseMessage>> action, string message)
     {
         _saving = true; _error = null; _message = null;
-        try { var response = await action(); if (response.IsSuccessStatusCode) { _selected = null; _message = message; await Load(); } else _error = await response.Content.ReadAsStringAsync(); }
-        catch (HttpRequestException) { _error = "The server could not be reached."; }
-        finally { _saving = false; }
+        try
+        {
+            var response = await action();
+            if (response.IsSuccessStatusCode)
+            {
+                _selected = null;
+                _message = message;
+                await LoadAsync();
+            }
+            else
+            {
+                _error = await response.Content.ReadAsStringAsync();
+            }
+        }
+        catch (HttpRequestException)
+        {
+            _error = "The server could not be reached.";
+        }
+        finally
+        {
+            _saving = false; _busy = false;
+        }
     }
+
+    private static string GetStatusClass(SupplierBillState state) => state switch
+    {
+        SupplierBillState.Paid => "is-success",
+        SupplierBillState.Posted or SupplierBillState.PartiallyPaid => "is-warning",
+        SupplierBillState.Cancelled => "is-error",
+        _ => "is-neutral"
+    };
+
+    private string PageUrl(int page) => $"/accounting/bills?page={page}&search={Uri.EscapeDataString(Search ?? string.Empty)}&state={_state}&fromDate={_fromDate:yyyy-MM-dd}&toDate={_toDate:yyyy-MM-dd}&sort={EffectiveSort}";
+
     private sealed class PostingForm { public Guid JournalId { get; set; } public Guid PayableAccountId { get; set; } public Guid ExpenseAccountId { get; set; } public Guid? TaxAccountId { get; set; } }
     private sealed class CreateForm { [System.ComponentModel.DataAnnotations.Required] public string PurchaseOrderId { get; set; } = ""; [System.ComponentModel.DataAnnotations.Required] public string SupplierReference { get; set; } = ""; public DateOnly BillDate { get; set; } = DateOnly.FromDateTime(DateTime.Today); public DateOnly DueDate { get; set; } = DateOnly.FromDateTime(DateTime.Today.AddDays(30)); }
 }
