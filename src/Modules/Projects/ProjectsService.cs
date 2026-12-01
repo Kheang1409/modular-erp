@@ -1,12 +1,16 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Security.Claims;
 using System.Text.Json;
 using Erp.Abstractions.Auditing;
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Organization;
 using Erp.Abstractions.Persistence;
+using Erp.Abstractions.Observability;
 using Erp.Modules.Projects.Contracts;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace Erp.Modules.Projects;
 
@@ -18,20 +22,38 @@ public sealed class ProjectsService(
     IClock clock,
     IAuditLogWriter audit,
     IHttpContextAccessor httpContextAccessor,
-    IBusinessTransactionCoordinator transactions) : IProjectsService
+    IBusinessTransactionCoordinator transactions,
+    ILogger<ProjectsService> logger) : IProjectsService
 {
-    public async Task<IReadOnlyList<ProjectResponse>> ListProjectsAsync(CancellationToken cancellationToken) =>
-        await database.Projects.AsNoTracking().OrderBy(x => x.Name).ThenBy(x => x.Id)
+    public async Task<IReadOnlyList<ProjectResponse>> ListProjectsAsync(CancellationToken cancellationToken)
+    {
+        using var activity = ActivitySources.Projects.StartActivity("Projects.ListProjects", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", "list");
+        return await database.Projects.AsNoTracking().OrderBy(x => x.Name).ThenBy(x => x.Id)
             .Select(x => ToResponse(x)).ToListAsync(cancellationToken);
+    }
 
-    public async Task<ProjectResponse?> GetProjectAsync(Guid id, CancellationToken cancellationToken) =>
-        await database.Projects.AsNoTracking().Where(x => x.Id == id)
+    public async Task<ProjectResponse?> GetProjectAsync(Guid id, CancellationToken cancellationToken)
+    {
+        using var activity = ActivitySources.Projects.StartActivity("Projects.GetProject", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", "get");
+        activity?.SetTag("erp.project_id", id.ToString());
+        return await database.Projects.AsNoTracking().Where(x => x.Id == id)
             .Select(x => ToResponse(x)).SingleOrDefaultAsync(cancellationToken);
+    }
 
     public async Task<ProjectResponse> CreateProjectAsync(ProjectRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Projects.StartActivity("Projects.CreateProject", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", "create");
+        activity?.SetTag("erp.project_name", request.Name.Trim());
+
         ValidateProject(request);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<ProjectsDbContext>();
         var now = clock.UtcNow;
         var entity = new ProjectRecord
         {
@@ -49,9 +71,16 @@ public sealed class ProjectsService(
             UpdatedBy = CurrentUserId(),
             ConcurrencyStamp = NewStamp()
         };
-        database.Projects.Add(entity);
-        await database.SaveChangesAsync(cancellationToken);
+        txDb.Projects.Add(entity);
+        await SaveAsync(txDb, cancellationToken);
         var response = ToResponse(entity);
+
+        activity?.SetTag("erp.project_id", entity.Id.ToString());
+        activity?.SetTag("erp.project_status", request.Status.ToString());
+
+        ProjectsLog.ProjectCreated(logger, entity.Id, entity.Name, request.Status.ToString());
+        ProjectsMetrics.ProjectsCreated.Add(1);
+
         await AuditAsync("projects.project.created", "Project", entity.Id, null, response, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return response;
@@ -59,34 +88,71 @@ public sealed class ProjectsService(
 
     public async Task<ProjectResponse> UpdateProjectAsync(Guid id, ProjectRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Projects.StartActivity("Projects.UpdateProject", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", "update");
+        activity?.SetTag("erp.project_id", id.ToString());
+        activity?.SetTag("erp.project_name", request.Name.Trim());
+
         ValidateProject(request, updating: true);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var entity = await database.Projects.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+        var txDb = transaction.GetEnlistedContext<ProjectsDbContext>();
+        var entity = await txDb.Projects.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
             ?? throw new KeyNotFoundException();
+        var fromStatus = entity.Status;
         EnsureStamp(entity, request.ConcurrencyStamp);
         EnsureProjectTransition(entity.Status, request.Status);
         var before = ToResponse(entity);
         entity.Name = request.Name.Trim(); entity.Description = Normalize(request.Description);
         entity.Status = request.Status; entity.StartDate = request.StartDate; entity.EndDate = request.EndDate;
         Touch(entity);
-        await SaveAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         var response = ToResponse(entity);
+
+        activity?.SetTag("erp.project_status", request.Status.ToString());
+        activity?.SetTag("erp.from_status", fromStatus.ToString());
+        activity?.SetTag("erp.to_status", request.Status.ToString());
+
+        var userId = CurrentUserId();
+        ProjectsLog.ProjectUpdated(logger, id, entity.Name, request.Status.ToString(), userId);
+        ProjectsMetrics.ProjectsUpdated.Add(1);
+
+        if (fromStatus != request.Status)
+        {
+            ProjectsLog.ProjectStatusChanged(logger, id, fromStatus.ToString(), request.Status.ToString(), userId);
+            ProjectsMetrics.ProjectsStatusChanged.Add(1);
+        }
+
         await AuditAsync("projects.project.updated", "Project", id, before, response, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return response;
     }
 
-    public async Task<IReadOnlyList<MilestoneResponse>> ListMilestonesAsync(Guid projectId, CancellationToken cancellationToken) =>
-        await database.Milestones.AsNoTracking().Where(x => x.ProjectId == projectId)
+    public async Task<IReadOnlyList<MilestoneResponse>> ListMilestonesAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        using var activity = ActivitySources.Projects.StartActivity("Projects.ListMilestones", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", "list");
+        activity?.SetTag("erp.project_id", projectId.ToString());
+        return await database.Milestones.AsNoTracking().Where(x => x.ProjectId == projectId)
             .OrderBy(x => x.DueDate).ThenBy(x => x.Name).Select(x => ToResponse(x)).ToListAsync(cancellationToken);
+    }
 
     public async Task<MilestoneResponse> SaveMilestoneAsync(Guid? id, MilestoneRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Projects.StartActivity(id is null ? "Projects.CreateMilestone" : "Projects.UpdateMilestone", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", id is null ? "create" : "update");
+        activity?.SetTag("erp.project_id", request.ProjectId.ToString());
+        activity?.SetTag("erp.milestone_name", request.Name.Trim());
+        if (id is not null) activity?.SetTag("erp.milestone_id", id.ToString());
+
         ValidateName(request.Name, "name");
         ValidateText(request.Description, 4000, "description");
         ValidateEnum(request.Status, "status");
         await EnsureProjectAsync(request.ProjectId, cancellationToken);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<ProjectsDbContext>();
         ProjectMilestone entity;
         MilestoneResponse? before = null;
         if (id is null)
@@ -108,22 +174,47 @@ public sealed class ProjectsService(
                 UpdatedBy = CurrentUserId(),
                 ConcurrencyStamp = NewStamp()
             };
-            database.Milestones.Add(entity);
+            txDb.Milestones.Add(entity);
         }
         else
         {
-            entity = await database.Milestones.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+            entity = await txDb.Milestones.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
                 ?? throw new KeyNotFoundException();
             if (entity.ProjectId != request.ProjectId) throw new KeyNotFoundException();
+            var fromStatus = entity.Status;
             EnsureStamp(entity, request.ConcurrencyStamp);
             EnsureWorkTransition(entity.Status, request.Status, "status");
             before = ToResponse(entity);
             entity.ProjectId = request.ProjectId; entity.Name = request.Name.Trim();
             entity.Description = Normalize(request.Description); entity.DueDate = request.DueDate;
             entity.Status = request.Status; Touch(entity);
+
+            activity?.SetTag("erp.from_status", fromStatus.ToString());
+            activity?.SetTag("erp.to_status", request.Status.ToString());
         }
-        await SaveAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         var response = ToResponse(entity);
+
+        activity?.SetTag("erp.milestone_id", entity.Id.ToString());
+        activity?.SetTag("erp.milestone_status", request.Status.ToString());
+
+        var userId = CurrentUserId();
+        if (id is null)
+        {
+            ProjectsLog.MilestoneCreated(logger, entity.Id, request.ProjectId, entity.Name, request.Status.ToString());
+            ProjectsMetrics.MilestonesCreated.Add(1);
+        }
+        else
+        {
+            ProjectsLog.MilestoneUpdated(logger, entity.Id, request.ProjectId, userId);
+            ProjectsMetrics.MilestonesUpdated.Add(1);
+            if (entity.Status != request.Status)
+            {
+                ProjectsLog.MilestoneStatusChanged(logger, entity.Id, entity.Status.ToString(), request.Status.ToString(), userId);
+                ProjectsMetrics.MilestonesStatusChanged.Add(1);
+            }
+        }
+
         await AuditAsync(id is null ? "projects.milestone.created" : "projects.milestone.updated",
             "ProjectMilestone", entity.Id, before, response, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -132,6 +223,11 @@ public sealed class ProjectsService(
 
     public async Task<IReadOnlyList<ProjectTaskResponse>> ListTasksAsync(Guid projectId, Guid? milestoneId, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Projects.StartActivity("Projects.ListTasks", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", "list");
+        activity?.SetTag("erp.project_id", projectId.ToString());
+        if (milestoneId is not null) activity?.SetTag("erp.milestone_id", milestoneId.ToString());
         var query = database.Tasks.AsNoTracking().Where(x => x.ProjectId == projectId);
         if (milestoneId is not null) query = query.Where(x => x.MilestoneId == milestoneId);
         return await query.OrderBy(x => x.DueDate).ThenBy(x => x.Title)
@@ -140,6 +236,13 @@ public sealed class ProjectsService(
 
     public async Task<ProjectTaskResponse> SaveTaskAsync(Guid? id, ProjectTaskRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Projects.StartActivity(id is null ? "Projects.CreateTask" : "Projects.UpdateTask", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", id is null ? "create" : "update");
+        activity?.SetTag("erp.project_id", request.ProjectId.ToString());
+        activity?.SetTag("erp.task_title", request.Title.Trim());
+        if (id is not null) activity?.SetTag("erp.task_id", id.ToString());
+
         ValidateName(request.Title, "title");
         ValidateText(request.Description, 4000, "description");
         ValidateEnum(request.Status, "status");
@@ -147,6 +250,7 @@ public sealed class ProjectsService(
         await EnsureMilestoneAsync(request.MilestoneId, request.ProjectId, cancellationToken);
         await EnsureAssigneeAsync(request.AssignedUserId, cancellationToken);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<ProjectsDbContext>();
         ProjectTask entity;
         ProjectTaskResponse? before = null;
         if (id is null)
@@ -170,13 +274,15 @@ public sealed class ProjectsService(
                 UpdatedBy = CurrentUserId(),
                 ConcurrencyStamp = NewStamp()
             };
-            database.Tasks.Add(entity);
+            txDb.Tasks.Add(entity);
         }
         else
         {
-            entity = await database.Tasks.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+            entity = await txDb.Tasks.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
                 ?? throw new KeyNotFoundException();
             if (entity.ProjectId != request.ProjectId) throw new KeyNotFoundException();
+            var fromStatus = entity.Status;
+            var oldAssignee = entity.AssignedUserId;
             EnsureStamp(entity, request.ConcurrencyStamp);
             EnsureWorkTransition(entity.Status, request.Status, "status");
             before = ToResponse(entity);
@@ -184,9 +290,43 @@ public sealed class ProjectsService(
             entity.Title = request.Title.Trim(); entity.Description = Normalize(request.Description);
             entity.DueDate = request.DueDate; entity.Status = request.Status;
             entity.AssignedUserId = request.AssignedUserId; Touch(entity);
+
+            activity?.SetTag("erp.from_status", fromStatus.ToString());
+            activity?.SetTag("erp.to_status", request.Status.ToString());
+            if (oldAssignee != request.AssignedUserId)
+            {
+                activity?.SetTag("erp.old_assignee", oldAssignee?.ToString());
+                activity?.SetTag("erp.new_assignee", request.AssignedUserId?.ToString());
+            }
         }
-        await SaveAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         var response = ToResponse(entity);
+
+        activity?.SetTag("erp.task_id", entity.Id.ToString());
+        activity?.SetTag("erp.task_status", request.Status.ToString());
+
+        var userId = CurrentUserId();
+        if (id is null)
+        {
+            ProjectsLog.TaskCreated(logger, entity.Id, request.ProjectId, entity.Title, request.Status.ToString());
+            ProjectsMetrics.TasksCreated.Add(1);
+        }
+        else
+        {
+            ProjectsLog.TaskUpdated(logger, entity.Id, request.ProjectId, userId);
+            ProjectsMetrics.TasksUpdated.Add(1);
+            if (entity.Status != request.Status)
+            {
+                ProjectsLog.TaskStatusChanged(logger, entity.Id, entity.Status.ToString(), request.Status.ToString(), userId);
+                ProjectsMetrics.TasksStatusChanged.Add(1);
+            }
+            if (entity.AssignedUserId != request.AssignedUserId && request.AssignedUserId is not null)
+            {
+                ProjectsLog.TaskAssigned(logger, entity.Id, request.AssignedUserId);
+                ProjectsMetrics.TasksAssigned.Add(1);
+            }
+        }
+
         await AuditAsync(id is null ? "projects.task.created" : "projects.task.updated",
             "ProjectTask", entity.Id, before, response, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -196,6 +336,13 @@ public sealed class ProjectsService(
     public async Task<IReadOnlyList<TimeEntryResponse>> ListTimeEntriesAsync(
         Guid projectId, DateOnly? from, DateOnly? through, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Projects.StartActivity("Projects.ListTimeEntries", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", "list");
+        activity?.SetTag("erp.project_id", projectId.ToString());
+        if (from is not null) activity?.SetTag("erp.date_from", from.Value.ToString(CultureInfo.InvariantCulture));
+        if (through is not null) activity?.SetTag("erp.date_through", through.Value.ToString(CultureInfo.InvariantCulture));
+
         if (from is not null && through is not null && from > through) throw Validation("dateRange", "The start date must not follow the end date.");
         var query = database.TimeEntries.AsNoTracking().Where(x => x.ProjectId == projectId);
         if (from is not null) query = query.Where(x => x.WorkDate >= from);
@@ -206,10 +353,19 @@ public sealed class ProjectsService(
 
     public async Task<TimeEntryResponse> SaveTimeEntryAsync(Guid? id, TimeEntryRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Projects.StartActivity(id is null ? "Projects.CreateTimeEntry" : "Projects.UpdateTimeEntry", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "projects");
+        activity?.SetTag("erp.operation", id is null ? "create" : "update");
+        activity?.SetTag("erp.project_id", request.ProjectId.ToString());
+        activity?.SetTag("erp.work_date", request.WorkDate.ToString(CultureInfo.InvariantCulture));
+        activity?.SetTag("erp.hours", request.Hours.ToString(CultureInfo.InvariantCulture));
+        if (id is not null) activity?.SetTag("erp.time_entry_id", id.ToString());
+
         ValidateTimeEntry(request);
         await EnsureProjectAsync(request.ProjectId, cancellationToken);
         await EnsureTaskAsync(request.TaskId, request.ProjectId, cancellationToken);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<ProjectsDbContext>();
         ProjectTimeEntry entity;
         TimeEntryResponse? before = null;
         if (id is null)
@@ -233,11 +389,11 @@ public sealed class ProjectsService(
                 UpdatedBy = CurrentUserId(),
                 ConcurrencyStamp = NewStamp()
             };
-            database.TimeEntries.Add(entity);
+            txDb.TimeEntries.Add(entity);
         }
         else
         {
-            entity = await database.TimeEntries.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+            entity = await txDb.TimeEntries.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
                 ?? throw new KeyNotFoundException();
             if (entity.ProjectId != request.ProjectId) throw new KeyNotFoundException();
             EnsureStamp(entity, request.ConcurrencyStamp);
@@ -247,8 +403,26 @@ public sealed class ProjectsService(
             entity.IsBillable = request.IsBillable; entity.Description = Normalize(request.Description);
             Touch(entity);
         }
-        await SaveAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         var response = ToResponse(entity);
+
+        activity?.SetTag("erp.time_entry_id", entity.Id.ToString());
+        activity?.SetTag("erp.user_id", entity.UserId?.ToString());
+
+        var userId = CurrentUserId();
+        if (id is null)
+        {
+            ProjectsLog.TimeEntryCreated(logger, entity.Id, request.ProjectId, entity.UserId ?? Guid.Empty, request.Hours);
+            ProjectsMetrics.TimeEntriesCreated.Add(1);
+            ProjectsMetrics.TimeEntryHours.Record((double)request.Hours);
+        }
+        else
+        {
+            ProjectsLog.TimeEntryUpdated(logger, entity.Id, request.ProjectId, request.Hours, userId);
+            ProjectsMetrics.TimeEntriesUpdated.Add(1);
+            ProjectsMetrics.TimeEntryHours.Record((double)request.Hours);
+        }
+
         await AuditAsync(id is null ? "projects.time-entry.created" : "projects.time-entry.updated",
             "ProjectTimeEntry", entity.Id, before, response, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -280,9 +454,9 @@ public sealed class ProjectsService(
             throw Validation("taskId", "The task must belong to this project.");
     }
 
-    private async Task SaveAsync(CancellationToken cancellationToken)
+    private static async Task SaveAsync(ProjectsDbContext txDb, CancellationToken cancellationToken)
     {
-        try { await database.SaveChangesAsync(cancellationToken); }
+        try { await txDb.SaveChangesAsync(cancellationToken); }
         catch (DbUpdateConcurrencyException) { throw new ProjectsConcurrencyException(); }
     }
 

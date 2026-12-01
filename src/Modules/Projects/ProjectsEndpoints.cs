@@ -19,11 +19,11 @@ internal static class ProjectsEndpoints
         projects.MapGet("/{id:guid}", GetProject).WithName("GetProject")
             .WithSummary("Get a project by ID.")
             .RequirePermission(ProjectsPermissions.Read);
-        projects.MapPost("/", (ProjectRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
+        projects.MapPost("/", ([FromBody] ProjectRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
                 Execute(() => service.CreateProjectAsync(request, token), "/api/v1/projects/", item => item.Id))
             .WithName("CreateProject").WithSummary("Create a project.")
             .RequirePermission(ProjectsPermissions.Manage);
-        projects.MapPut("/{id:guid}", (Guid id, ProjectRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
+        projects.MapPut("/{id:guid}", (Guid id, [FromBody] ProjectRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
                 Execute(() => service.UpdateProjectAsync(id, request, token)))
             .WithName("UpdateProject").WithSummary("Update a project using its current concurrency stamp.")
             .RequirePermission(ProjectsPermissions.Manage);
@@ -33,12 +33,12 @@ internal static class ProjectsEndpoints
                 service.ListMilestonesAsync(projectId, token))
             .WithName("ListProjectMilestones").WithSummary("List a project's milestones.")
             .RequirePermission(ProjectsPermissions.Read);
-        milestones.MapPost("/", (Guid projectId, MilestoneRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
+        milestones.MapPost("/", (Guid projectId, [FromBody] MilestoneRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
                 Execute(() => service.SaveMilestoneAsync(null, request with { ProjectId = projectId }, token),
                     $"/api/v1/projects/{projectId}/milestones/", item => item.Id))
             .WithName("CreateProjectMilestone").WithSummary("Create a milestone for a project.")
             .RequirePermission(ProjectsPermissions.Manage);
-        milestones.MapPut("/{id:guid}", (Guid projectId, Guid id, MilestoneRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
+        milestones.MapPut("/{id:guid}", (Guid projectId, Guid id, [FromBody] MilestoneRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
                 Execute(() => service.SaveMilestoneAsync(id, request with { ProjectId = projectId }, token)))
             .WithName("UpdateProjectMilestone").WithSummary("Update a project milestone.")
             .RequirePermission(ProjectsPermissions.Manage);
@@ -48,12 +48,12 @@ internal static class ProjectsEndpoints
                 service.ListTasksAsync(projectId, milestoneId, token))
             .WithName("ListProjectTasks").WithSummary("List a project's tasks, optionally filtered by milestone.")
             .RequirePermission(ProjectsPermissions.Read);
-        tasks.MapPost("/", (Guid projectId, ProjectTaskRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
+        tasks.MapPost("/", (Guid projectId, [FromBody] ProjectTaskRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
                 Execute(() => service.SaveTaskAsync(null, request with { ProjectId = projectId }, token),
                     $"/api/v1/projects/{projectId}/tasks/", item => item.Id))
             .WithName("CreateProjectTask").WithSummary("Create a task for a project.")
             .RequirePermission(ProjectsPermissions.Manage);
-        tasks.MapPut("/{id:guid}", (Guid projectId, Guid id, ProjectTaskRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
+        tasks.MapPut("/{id:guid}", (Guid projectId, Guid id, [FromBody] ProjectTaskRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
                 Execute(() => service.SaveTaskAsync(id, request with { ProjectId = projectId }, token)))
             .WithName("UpdateProjectTask").WithSummary("Update a project task.")
             .RequirePermission(ProjectsPermissions.Manage);
@@ -63,12 +63,12 @@ internal static class ProjectsEndpoints
                 service.ListTimeEntriesAsync(projectId, from, to, token))
             .WithName("ListProjectTimeEntries").WithSummary("List time entries, optionally bounded by work dates.")
             .RequirePermission(ProjectsPermissions.Read);
-        time.MapPost("/", (Guid projectId, TimeEntryRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
+        time.MapPost("/", (Guid projectId, [FromBody] TimeEntryRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
                 Execute(() => service.SaveTimeEntryAsync(null, request with { ProjectId = projectId }, token),
                     $"/api/v1/projects/{projectId}/time-entries/", item => item.Id))
             .WithName("CreateProjectTimeEntry").WithSummary("Record project hours and billable status for later integration.")
             .RequirePermission(ProjectsPermissions.Manage);
-        time.MapPut("/{id:guid}", (Guid projectId, Guid id, TimeEntryRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
+        time.MapPut("/{id:guid}", (Guid projectId, Guid id, [FromBody] TimeEntryRequest request, [FromServices] IProjectsService service, CancellationToken token) =>
                 Execute(() => service.SaveTimeEntryAsync(id, request with { ProjectId = projectId }, token)))
             .WithName("UpdateProjectTimeEntry").WithSummary("Update a project time entry.")
             .RequirePermission(ProjectsPermissions.Manage);
