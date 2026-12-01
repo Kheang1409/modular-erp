@@ -2,6 +2,7 @@ using Erp.Abstractions.Context;
 using Erp.Abstractions.Persistence;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Design;
 using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Erp.Modules.Products;
@@ -90,5 +91,15 @@ public sealed class ProductsDbContext(
                 throw new InvalidOperationException("Cross-tenant or cross-company product writes are not permitted.");
         }
         return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
+}
+
+public sealed class ProductsDesignTimeFactory : IDesignTimeDbContextFactory<ProductsDbContext>
+{
+    public ProductsDbContext CreateDbContext(string[] args)
+    {
+        var optionsBuilder = new DbContextOptionsBuilder<ProductsDbContext>()
+            .UseNpgsql("Host=localhost;Database=erp_design;Username=erp;Password=design_only");
+        return new ProductsDbContext(optionsBuilder.Options);
     }
 }

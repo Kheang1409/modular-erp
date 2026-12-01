@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.Linq;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
@@ -6,8 +8,10 @@ using Erp.Abstractions.Auditing;
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Currencies;
 using Erp.Abstractions.Persistence;
+using Erp.Abstractions.Observability;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace Erp.Modules.Products;
 
@@ -26,7 +30,8 @@ public interface IProductService
 public sealed class ProductService(
     ProductsDbContext database, ITenantContext tenantContext, ICompanyContext companyContext,
     ICurrencyConfigurationService currencies, IClock clock, IAuditLogWriter audit,
-    IHttpContextAccessor httpContextAccessor, IBusinessTransactionCoordinator transactions) : IProductService
+    IHttpContextAccessor httpContextAccessor, IBusinessTransactionCoordinator transactions,
+    ILogger<ProductService> logger) : IProductService
 {
     public async Task<ProductOptions> GetOptionsAsync(CancellationToken cancellationToken)
     {
@@ -47,48 +52,108 @@ public sealed class ProductService(
 
     public async Task<ProductPage> SearchAsync(ProductQuery query, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Products.StartActivity("Products.Search", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "products");
+        activity?.SetTag("erp.operation", "search");
+        activity?.SetTag("erp.page", query.Page.ToString(CultureInfo.InvariantCulture));
+        activity?.SetTag("erp.page_size", query.PageSize.ToString(CultureInfo.InvariantCulture));
+        if (query.Search is not null) activity?.SetTag("erp.search", query.Search);
+        if (query.Type is not null) activity?.SetTag("erp.type", query.Type.ToString());
+        if (query.TracksInventory is not null) activity?.SetTag("erp.tracks_inventory", query.TracksInventory.Value.ToString(CultureInfo.InvariantCulture));
+
         ValidateQuery(query);
-        var products = database.Products.AsNoTracking();
-        if (!query.IncludeArchived) products = products.Where(x => !x.IsArchived);
-        if (query.Type is not null) products = products.Where(x => x.Type == query.Type);
-        if (query.TracksInventory is not null) products = products.Where(x => x.TracksInventory == query.TracksInventory);
+
+        var tenantId = RequiredTenant();
+        var companyId = RequiredCompany();
+        var includeArchived = query.IncludeArchived;
+
+        // Build query with base filtering
+        IQueryable<Product> productsQuery = database.Products.AsNoTracking()
+            .Where(p => p.TenantId == tenantId && p.CompanyId == companyId && (includeArchived || !p.IsArchived));
+
+        if (query.Type is not null)
+        {
+            productsQuery = productsQuery.Where(p => p.Type == query.Type.Value);
+        }
+
+        if (query.TracksInventory is not null)
+        {
+            productsQuery = productsQuery.Where(p => p.TracksInventory == query.TracksInventory.Value);
+        }
+
+        // Apply search filter (cannot be compiled due to dynamic search term)
         if (!string.IsNullOrWhiteSpace(query.Search))
         {
             var search = query.Search.Trim();
-            products = products.Where(x => EF.Functions.ILike(x.Name, $"%{search}%") ||
+            productsQuery = productsQuery.Where(x => EF.Functions.ILike(x.Name, $"%{search}%") ||
                 EF.Functions.ILike(x.Sku, $"%{search}%") ||
                 (x.Barcode != null && EF.Functions.ILike(x.Barcode, $"%{search}%")) ||
                 (x.Description != null && EF.Functions.ILike(x.Description, $"%{search}%")));
         }
-        products = (query.Sort.ToLowerInvariant(), query.Descending) switch
+
+        // Apply sorting
+        productsQuery = (query.Sort.ToLowerInvariant(), query.Descending) switch
         {
-            ("sku", false) => products.OrderBy(x => x.Sku).ThenBy(x => x.Id),
-            ("sku", true) => products.OrderByDescending(x => x.Sku).ThenByDescending(x => x.Id),
-            ("price", false) => products.OrderBy(x => x.SalePrice).ThenBy(x => x.Id),
-            ("price", true) => products.OrderByDescending(x => x.SalePrice).ThenByDescending(x => x.Id),
-            ("created", false) => products.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id),
-            ("created", true) => products.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id),
-            ("updated", false) => products.OrderBy(x => x.UpdatedAtUtc).ThenBy(x => x.Id),
-            ("updated", true) => products.OrderByDescending(x => x.UpdatedAtUtc).ThenByDescending(x => x.Id),
-            ("name", true) => products.OrderByDescending(x => x.Name).ThenByDescending(x => x.Id),
-            _ => products.OrderBy(x => x.Name).ThenBy(x => x.Id)
+            ("sku", false) => productsQuery.OrderBy(x => x.Sku).ThenBy(x => x.Id),
+            ("sku", true) => productsQuery.OrderByDescending(x => x.Sku).ThenByDescending(x => x.Id),
+            ("price", false) => productsQuery.OrderBy(x => x.SalePrice).ThenBy(x => x.Id),
+            ("price", true) => productsQuery.OrderByDescending(x => x.SalePrice).ThenByDescending(x => x.Id),
+            ("created", false) => productsQuery.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id),
+            ("created", true) => productsQuery.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id),
+            ("updated", false) => productsQuery.OrderBy(x => x.UpdatedAtUtc).ThenBy(x => x.Id),
+            ("updated", true) => productsQuery.OrderByDescending(x => x.UpdatedAtUtc).ThenByDescending(x => x.Id),
+            ("name", true) => productsQuery.OrderByDescending(x => x.Name).ThenByDescending(x => x.Id),
+            _ => productsQuery.OrderBy(x => x.Name).ThenBy(x => x.Id)
         };
-        var total = await products.CountAsync(cancellationToken);
-        var items = await products.Skip((query.Page - 1) * query.PageSize).Take(query.PageSize)
-            .Select(x => ToDto(x)).ToListAsync(cancellationToken);
+
+        var total = await productsQuery.CountAsync(cancellationToken);
+        var items = await productsQuery.Skip((query.Page - 1) * query.PageSize).Take(query.PageSize)
+            .Select(x => ToDto(x))
+            .ToListAsync(cancellationToken);
+
+        activity?.SetTag("erp.total", total.ToString(CultureInfo.InvariantCulture));
+        activity?.SetTag("erp.result_count", items.Count.ToString(CultureInfo.InvariantCulture));
+
+        ProductsLog.SearchExecuted(logger, query.Page, query.PageSize, total);
+        ProductsMetrics.SearchesExecuted.Add(1);
+        ProductsMetrics.SearchResultCount.Record(items.Count);
+
         return new(query.Page, query.PageSize, total, items);
     }
 
-    public async Task<ProductDto?> GetAsync(Guid id, CancellationToken cancellationToken) =>
-        await database.Products.AsNoTracking().Where(x => x.Id == id).Select(x => ToDto(x))
+    public async Task<ProductDto?> GetAsync(Guid id, CancellationToken cancellationToken)
+    {
+        using var activity = ActivitySources.Products.StartActivity("Products.Get", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "products");
+        activity?.SetTag("erp.operation", "get");
+        activity?.SetTag("erp.product_id", id.ToString());
+
+        var product = await database.Products.AsNoTracking().Where(x => x.Id == id).Select(x => ToDto(x))
             .SingleOrDefaultAsync(cancellationToken);
+
+        if (product is not null)
+        {
+            activity?.SetTag("erp.sku", product.Sku);
+            activity?.SetTag("erp.type", product.Type.ToString());
+        }
+
+        return product;
+    }
 
     public async Task<ProductDto> CreateAsync(ProductRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Products.StartActivity("Products.Create", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "products");
+        activity?.SetTag("erp.operation", "create");
+        activity?.SetTag("erp.type", request.Type.ToString());
+        activity?.SetTag("erp.sku", request.Sku?.Trim().ToUpperInvariant() ?? "");
+        activity?.SetTag("erp.name", request.Name?.Trim() ?? "");
+
         var values = Validate(request);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<ProductsDbContext>();
         await ValidateReferencesAsync(values, cancellationToken);
-        await EnsureUniqueAsync(values.Sku!, values.Barcode, null, cancellationToken);
+        await EnsureUniqueAsync(txDb, values.Sku!, values.Barcode, null, cancellationToken);
         var now = clock.UtcNow;
         var product = new Product
         {
@@ -112,26 +177,39 @@ public sealed class ProductService(
             UpdatedBy = CurrentUserId(),
             ConcurrencyStamp = NewStamp()
         };
-        database.Products.Add(product);
-        await SaveAsync(cancellationToken);
+        txDb.Products.Add(product);
+        await SaveAsync(txDb, cancellationToken);
         await AuditAsync("products.created", product, null, cancellationToken);
         var result = ToDto(product);
+
+        activity?.SetTag("erp.product_id", product.Id.ToString());
+
+        var userId = CurrentUserId();
+        ProductsLog.ProductCreated(logger, product.Id, product.Sku, product.Name, product.Type.ToString());
+        ProductsMetrics.ProductsCreated.Add(1);
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
     public async Task<ProductDto> UpdateAsync(Guid id, ProductRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Products.StartActivity("Products.Update", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "products");
+        activity?.SetTag("erp.operation", "update");
+        activity?.SetTag("erp.product_id", id.ToString());
+
         if (string.IsNullOrWhiteSpace(request.ConcurrencyStamp))
             throw Validation("concurrencyStamp", "Concurrency stamp is required.");
         var values = Validate(request);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<ProductsDbContext>();
         await ValidateReferencesAsync(values, cancellationToken);
-        var product = await database.Products.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+        var product = await txDb.Products.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
             ?? throw new KeyNotFoundException("Product was not found.");
         if (!StringComparer.Ordinal.Equals(product.ConcurrencyStamp, values.ConcurrencyStamp))
             throw new ProductConcurrencyException();
-        await EnsureUniqueAsync(values.Sku!, values.Barcode, id, cancellationToken);
+        await EnsureUniqueAsync(txDb, values.Sku!, values.Barcode, id, cancellationToken);
         var before = JsonSerializer.Serialize(ToDto(product));
         product.Type = values.Type; product.Sku = values.Sku!; product.Name = values.Name!;
         product.Description = values.Description; product.Barcode = values.Barcode;
@@ -139,36 +217,64 @@ public sealed class ProductService(
         product.CurrencyCode = values.CurrencyCode!; product.SalesUnitCode = values.SalesUnitCode!;
         product.PurchaseUnitCode = values.PurchaseUnitCode!; product.TracksInventory = values.TracksInventory;
         product.UpdatedAtUtc = clock.UtcNow; product.UpdatedBy = CurrentUserId(); product.ConcurrencyStamp = NewStamp();
-        await SaveAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         await AuditAsync("products.updated", product, before, cancellationToken);
         var result = ToDto(product);
+
+        var userId = CurrentUserId();
+        ProductsLog.ProductUpdated(logger, id, product.Sku, userId);
+        ProductsMetrics.ProductsUpdated.Add(1);
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
     public async Task<ProductDto> SetArchivedAsync(Guid id, string concurrencyStamp, bool archived, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Products.StartActivity(archived ? "Products.Archive" : "Products.Reactivate", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "products");
+        activity?.SetTag("erp.operation", archived ? "archive" : "reactivate");
+        activity?.SetTag("erp.product_id", id.ToString());
+
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var product = await database.Products.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+        var txDb = transaction.GetEnlistedContext<ProductsDbContext>();
+        var product = await txDb.Products.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
             ?? throw new KeyNotFoundException("Product was not found.");
         if (!StringComparer.Ordinal.Equals(product.ConcurrencyStamp, concurrencyStamp))
             throw new ProductConcurrencyException();
         var before = JsonSerializer.Serialize(ToDto(product));
         product.IsArchived = archived; product.UpdatedAtUtc = clock.UtcNow;
         product.UpdatedBy = CurrentUserId(); product.ConcurrencyStamp = NewStamp();
-        await SaveAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         await AuditAsync(archived ? "products.archived" : "products.reactivated", product, before, cancellationToken);
         var result = ToDto(product);
+
+        var userId = CurrentUserId();
+        if (archived)
+        {
+            ProductsLog.ProductArchived(logger, id, userId);
+            ProductsMetrics.ProductsArchived.Add(1);
+        }
+        else
+        {
+            ProductsLog.ProductReactivated(logger, id, userId);
+            ProductsMetrics.ProductsReactivated.Add(1);
+        }
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
     public async Task<ProductCsvImportResult> ImportCsvAsync(Stream csv, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Products.StartActivity("Products.ImportCsv", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "products");
+        activity?.SetTag("erp.operation", "import_csv");
+
         using var reader = new StreamReader(csv, Encoding.UTF8, true, leaveOpen: true);
         var header = await reader.ReadLineAsync(cancellationToken);
         if (header is null) return new(0, ["CSV is empty."]);
-        var columns = ParseCsvLine(header.TrimStart('\uFEFF')).Select((value, index) => (value: value.Trim().ToLowerInvariant(), index))
+        var columns = ParseCsvLine(header.TrimStart('﻿')).Select((value, index) => (value: value.Trim().ToLowerInvariant(), index))
             .ToDictionary(x => x.value, x => x.index, StringComparer.OrdinalIgnoreCase);
         if (!columns.ContainsKey("type") || !columns.ContainsKey("sku") || !columns.ContainsKey("name"))
             return new(0, ["Header must include type, sku, and name."]);
@@ -196,13 +302,27 @@ public sealed class ProductService(
                 errors.Add($"Line {lineNumber}: {exception.Message}");
             }
         }
+
+        activity?.SetTag("erp.imported", imported.ToString(CultureInfo.InvariantCulture));
+        activity?.SetTag("erp.errors", errors.Count.ToString(CultureInfo.InvariantCulture));
+
+        ProductsLog.CsvImportCompleted(logger, imported, errors.Count);
+        ProductsMetrics.CsvImportsCompleted.Add(1);
+        ProductsMetrics.CsvImportedCount.Record(imported);
+        ProductsMetrics.CsvImportErrors.Record(errors.Count);
+
         return new(imported, errors);
     }
 
     public async Task ExportCsvAsync(ProductQuery query, Stream destination, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Products.StartActivity("Products.ExportCsv", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "products");
+        activity?.SetTag("erp.operation", "export_csv");
+
         await using var writer = new StreamWriter(destination, new UTF8Encoding(false), leaveOpen: true);
         await writer.WriteLineAsync("type,sku,name,description,barcode,salePrice,cost,currencyCode,salesUnitCode,purchaseUnitCode,tracksInventory,isArchived".AsMemory(), cancellationToken);
+        var totalExported = 0;
         for (var pageNumber = 1; ; pageNumber++)
         {
             var page = await SearchAsync(query with { Page = pageNumber, PageSize = 100 }, cancellationToken);
@@ -214,9 +334,15 @@ public sealed class ProductService(
                     item.TracksInventory.ToString(CultureInfo.InvariantCulture), item.IsArchived.ToString(CultureInfo.InvariantCulture) }.Select(Csv));
                 await writer.WriteLineAsync(line.AsMemory(), cancellationToken);
             }
+            totalExported += page.Items.Count;
             await writer.FlushAsync(cancellationToken);
             if (page.Page * page.PageSize >= page.Total) break;
         }
+
+        activity?.SetTag("erp.exported", totalExported.ToString(CultureInfo.InvariantCulture));
+
+        ProductsLog.CsvExportCompleted(logger, totalExported);
+        ProductsMetrics.CsvExportsCompleted.Add(1);
     }
 
     internal static ProductRequest Validate(ProductRequest input)
@@ -258,17 +384,17 @@ public sealed class ProductService(
             throw Validation("units", "Sales and purchase units must be active units of measure.");
     }
 
-    private async Task EnsureUniqueAsync(string sku, string? barcode, Guid? excludedId, CancellationToken cancellationToken)
+    private static async Task EnsureUniqueAsync(ProductsDbContext txDb, string sku, string? barcode, Guid? excludedId, CancellationToken cancellationToken)
     {
-        if (await database.Products.AnyAsync(x => x.Id != excludedId && x.Sku == sku, cancellationToken))
+        if (await txDb.Products.AnyAsync(x => x.Id != excludedId && x.Sku == sku, cancellationToken))
             throw new ProductConflictException($"SKU '{sku}' already exists in this company.");
-        if (barcode is not null && await database.Products.AnyAsync(x => x.Id != excludedId && x.Barcode == barcode, cancellationToken))
+        if (barcode is not null && await txDb.Products.AnyAsync(x => x.Id != excludedId && x.Barcode == barcode, cancellationToken))
             throw new ProductConflictException($"Barcode '{barcode}' already exists in this company.");
     }
 
-    private async Task SaveAsync(CancellationToken cancellationToken)
+    private static async Task SaveAsync(ProductsDbContext txDb, CancellationToken cancellationToken)
     {
-        try { await database.SaveChangesAsync(cancellationToken); }
+        try { await txDb.SaveChangesAsync(cancellationToken); }
         catch (DbUpdateConcurrencyException) { throw new ProductConcurrencyException(); }
         catch (DbUpdateException exception) when (exception.InnerException?.Message.Contains("IX_products_", StringComparison.Ordinal) == true)
         { throw new ProductConflictException("The SKU or barcode already exists in this company."); }

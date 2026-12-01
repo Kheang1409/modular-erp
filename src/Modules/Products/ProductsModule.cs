@@ -21,9 +21,19 @@ public sealed class ProductsModule : IErpModule
 
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration)
     {
-        services.AddDbContext<ProductsDbContext>((provider, options) => options.UseNpgsql(
-            provider.GetRequiredService<IRelationalDatabaseSession>().Connection,
-            postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "products")));
+        var connectionString = configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+        services.AddDbContextPool<ProductsDbContext>((provider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "products"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        services.AddPooledDbContextFactory<ProductsDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "products"));
+            options.EnableSensitiveDataLogging(false);
+        });
         services.AddScoped<IProductService, ProductService>();
         services.AddScoped<IProductDirectory, ProductDirectory>();
         services.AddScoped<IPurchasingProductDirectory, PurchasingProductDirectory>();
