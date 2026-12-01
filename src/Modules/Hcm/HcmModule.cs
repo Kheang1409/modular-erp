@@ -27,9 +27,19 @@ public sealed class HcmModule : IErpModule
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration)
     {
         services.AddHttpContextAccessor();
-        services.AddDbContext<HcmDbContext>((provider, options) => options.UseNpgsql(
-            provider.GetRequiredService<IRelationalDatabaseSession>().Connection,
-            postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "hcm")));
+        var connectionString = configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+        services.AddDbContextPool<HcmDbContext>((provider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "hcm"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        services.AddPooledDbContextFactory<HcmDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "hcm"));
+            options.EnableSensitiveDataLogging(false);
+        });
         services.AddScoped<HcmService>();
         services.AddScoped<IHcmService>(provider => provider.GetRequiredService<HcmService>());
         services.AddScoped<IEmployeeDirectory>(provider => provider.GetRequiredService<HcmService>());

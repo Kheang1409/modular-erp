@@ -1,13 +1,236 @@
 @page "/hcm/attendance"
 @using System.Net.Http.Json
-@using Erp.Modules.Hcm.Contracts
+@using Erp.Modules.Hcm
+@using HcmContracts = Erp.Modules.Hcm.Contracts
 @using Microsoft.AspNetCore.Authorization
+@using Microsoft.AspNetCore.Components.Forms
+@using Microsoft.AspNetCore.Components.Authorization
 @attribute [Authorize(Policy = HcmPermissions.Read)]
+@inject IHcmService Hcm
 @inject HttpClient Http
-<PageTitle>Attendance</PageTitle><article class="card entity-page module-workspace"><div class="page-heading"><div><p class="eyebrow">People operations</p><h1>Attendance</h1><p class="muted">Record daily check-ins and complete open attendance records.</p></div></div>
-@if(_error is not null){<div class="notice notice-error" role="alert">@_error</div>} @if(_notice is not null){<div class="notice notice-success" role="status">@_notice</div>}
-<AuthorizeView Context="auth0" Policy="@HcmPermissions.Manage"><section class="module-panel"><h2>Check in</h2><EditForm Model="_form" OnValidSubmit="CheckIn" FormName="attendance-checkin"><div class="form-grid"><label>Employee ID<InputText @bind-Value="_form.EmployeeId"/></label><label>Work date<InputDate @bind-Value="_form.WorkDate"/></label></div><button type="submit" disabled="@_busy">Record check-in</button></EditForm></section></AuthorizeView>
-<section class="module-panel"><h2>Attendance records</h2>@if(_items is null){<p role="status">Loading attendance…</p>}else if(_items.Count==0){<p class="empty-state">No attendance records.</p>}else{<div class="table-scroll" tabindex="0"><table class="data-table"><thead><tr><th>Employee</th><th>Work date</th><th>Check-in UTC</th><th>Check-out UTC</th><th>Status</th><th>Action</th></tr></thead><tbody>@foreach(var x in _items){<tr><td>@x.EmployeeName</td><td>@x.WorkDate</td><td>@(x.CheckedInAtUtc?.ToString("HH:mm")??"—")</td><td>@(x.CheckedOutAtUtc?.ToString("HH:mm")??"Open")</td><td>@x.ApprovalStatus</td><td>@if(x.CheckedOutAtUtc is null){<AuthorizeView Context="auth0" Policy="@HcmPermissions.Manage"><button class="button button-secondary button-small" @onclick="()=>CheckOut(x.Id)">Check out</button></AuthorizeView>}</td></tr>}</tbody></table></div>}</section></article>
-@code {private List<AttendanceRecordDto>? _items;private string? _error,_notice;private bool _busy;private CheckinForm _form=new();protected override async Task OnInitializedAsync()=>await Load();private async Task Load(){try{_items=await Http.GetFromJsonAsync<List<AttendanceRecordDto>>("api/v1/hcm/attendance")??[];}catch(HttpRequestException){_error="Attendance could not be loaded.";_items=[];}}private async Task CheckIn(){if(!Guid.TryParse(_form.EmployeeId,out var id)){_error="Enter a valid employee ID.";return;}await Send("api/v1/hcm/attendance/check-in",new CheckInRequest(id,_form.WorkDate,DateTimeOffset.UtcNow));}private async Task CheckOut(Guid id)=>await Send($"api/v1/hcm/attendance/{id}/check-out",new CheckOutRequest(DateTimeOffset.UtcNow));private async Task Send<T>(string uri,T body){_busy=true;_error=null;try{var response=await Http.PostAsJsonAsync(uri,body);if(!response.IsSuccessStatusCode){_error="The request was rejected. Check values and permissions.";return;}_notice="Attendance updated.";await Load();}catch(HttpRequestException){_error="The request could not be completed.";}finally{_busy=false;}}private sealed class CheckinForm{public string EmployeeId{get;set;}="";public DateOnly WorkDate{get;set;}=DateOnly.FromDateTime(DateTime.Today);}}
+@inject NavigationManager Navigation
 
+<PageTitle>Attendance</PageTitle>
+<article class="card entity-page module-workspace">
+    <div class="page-heading">
+        <div><p class="eyebrow">People operations</p><h1>Attendance</h1><p class="muted">Record daily check-ins and complete open attendance records.</p></div>
+    </div>
 
+    @if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+    @if (_notice is not null) { <div class="notice notice-success" role="status">@_notice</div> }
+
+    <AuthorizeView Policy="@HcmPermissions.Manage" Context="auth">
+        <Authorized>
+            <section class="module-panel master-data-import" aria-labelledby="attendance-checkin-heading">
+                <div class="section-heading"><div><p class="eyebrow">Check in</p><h2 id="attendance-checkin-heading">Record check-in</h2></div></div>
+                <EditForm Model="_form" OnValidSubmit="CheckIn" FormName="attendance-checkin">
+                    <div class="form-grid">
+                        <label><span>Employee ID</span><InputText @bind-Value="_form.EmployeeId" placeholder="Employee ID (GUID)" /></label>
+                        <label><span>Work date</span><InputDate @bind-Value="_form.WorkDate" /></label>
+                    </div>
+                    <button type="submit" disabled="@_busy">@(_busy ? "Recording..." : "Record check-in")</button>
+                </EditForm>
+            </section>
+        </Authorized>
+    </AuthorizeView>
+
+    <EditForm Model="this" OnSubmit="SearchAsync" FormName="attendance-search" class="filter-bar">
+        <label class="filter-search"><span>Search attendance</span><InputText @bind-Value="Search" placeholder="Employee name" /></label>
+        <label><span>Approval status</span><InputSelect @bind-Value="_approvalStatus"><option value="">All statuses</option><option value="Pending">Pending</option><option value="Finalized">Finalized</option><option value="Rejected">Rejected</option></InputSelect></label>
+        <label><span>Work date</span><InputDate @bind-Value="_workDate" /></label>
+        <label><span>Sort by</span><InputSelect @bind-Value="Sort"><option value="workDate">Work date</option><option value="employeeName">Employee</option></InputSelect></label>
+        <button type="submit">Apply filters</button>
+    </EditForm>
+
+    @if (_loading) { <div class="loading-state" role="status">Loading attendance...</div> }
+    else if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+    else if (_page is null || _page.Items.Count == 0)
+    {
+        <div class="empty-state"><h2>No attendance records found</h2><p>Adjust the filters or record the first check-in.</p></div>
+    }
+    else
+    {
+        <div class="list-meta"><strong>@_page.Total record@(_page.Total == 1 ? "" : "s")</strong><span>Showing @_page.Items.Count on page @_page.Page</span></div>
+        <div class="table-scroll" tabindex="0">
+            <table class="data-table">
+                <thead><tr><th scope="col">Employee</th><th scope="col">Work date</th><th scope="col">Check-in (UTC)</th><th scope="col">Check-out (UTC)</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead>
+                <tbody>
+                    @foreach (var record in _page.Items)
+                    {
+                        <tr>
+                            <td data-label="Employee">@record.EmployeeName</td>
+                            <td data-label="Work date">@record.WorkDate.ToString("yyyy-MM-dd")</td>
+                            <td data-label="Check-in (UTC)">@(record.CheckedInAtUtc?.ToString("HH:mm") ?? "â€”")</td>
+                            <td data-label="Check-out (UTC)">@(record.CheckedOutAtUtc?.ToString("HH:mm") ?? "Open")</td>
+                            <td data-label="Status"><span class="status-badge @GetStatusClass(record.ApprovalStatus)">@record.ApprovalStatus</span></td>
+                            <td data-label="Action">
+                                @if (record.CheckedOutAtUtc is null)
+                                {
+                                    <AuthorizeView Policy="@HcmPermissions.Manage" Context="auth">
+                                        <Authorized>
+                                            <button type="button" class="button button-secondary button-small" disabled="@_busy" @onclick="() => CheckOutAsync(record.Id)">Check out</button>
+                                        </Authorized>
+                                    </AuthorizeView>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+        <div class="list-footer">
+            <nav aria-label="Attendance pages" class="pager">
+                <a class="button button-secondary button-small @(EffectivePage <= 1 ? "is-disabled" : null)" aria-disabled="@(EffectivePage <= 1)" href="@(EffectivePage > 1 ? PageUrl(EffectivePage - 1) : null)">Previous</a>
+                <span>Page @EffectivePage of @TotalPages</span>
+                <a class="button button-secondary button-small @(EffectivePage >= TotalPages ? "is-disabled" : null)" aria-disabled="@(EffectivePage >= TotalPages)" href="@(EffectivePage < TotalPages ? PageUrl(EffectivePage + 1) : null)">Next</a>
+            </nav>
+        </div>
+    }
+</article>
+
+@code {
+    [SupplyParameterFromQuery] public string? Search { get; set; }
+    [SupplyParameterFromQuery(Name = "employeeId")] public string? EmployeeIdQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "approvalStatus")] public string? ApprovalStatusQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "workDate")] public string? WorkDateQuery { get; set; }
+    [SupplyParameterFromQuery] public string? Sort { get; set; } = "workDate";
+    [SupplyParameterFromQuery] public int Page { get; set; } = 1;
+
+    private HcmContracts.AttendancePage? _page;
+    private AttendanceApprovalStatus? _approvalStatus;
+    private DateOnly? _workDate;
+    private bool _loading;
+    private string? _error;
+    private string? _notice;
+    private bool _busy;
+
+    private readonly CheckinForm _form = new();
+
+    private static readonly string[] AllowedSorts = ["workDate", "employeeName"];
+
+    private int EffectivePage => Math.Max(1, Page);
+    private string EffectiveSort => AllowedSorts.Contains(Sort, StringComparer.OrdinalIgnoreCase) ? Sort! : "workDate";
+    private int TotalPages => Math.Max(1, (int)Math.Ceiling((_page?.Total ?? 0) / (double)(_page?.PageSize ?? 25)));
+
+    protected override async Task OnParametersSetAsync()
+    {
+        Search = string.IsNullOrWhiteSpace(Search) ? null : Search.Trim();
+        _approvalStatus = Enum.TryParse<AttendanceApprovalStatus>(ApprovalStatusQuery?.Trim(), true, out var status) ? status : null;
+        _workDate = DateOnly.TryParse(WorkDateQuery?.Trim(), out var date) ? date : null;
+        Sort = EffectiveSort;
+        await LoadAsync();
+    }
+
+    private async Task SearchAsync()
+    {
+        var url = $"/hcm/attendance?page=1&search={Uri.EscapeDataString(Search ?? string.Empty)}&approvalStatus={_approvalStatus}&workDate={_workDate?.ToString("yyyy-MM-dd")}&sort={EffectiveSort}";
+        Navigation.NavigateTo(url);
+        await Task.CompletedTask;
+    }
+
+    private async Task LoadAsync()
+    {
+        _loading = true;
+        _error = null;
+        try
+        {
+            Guid? employeeId = null;
+            if (!string.IsNullOrWhiteSpace(EmployeeIdQuery) && Guid.TryParse(EmployeeIdQuery, out var parsed))
+            {
+                employeeId = parsed;
+            }
+
+            _page = await Hcm.SearchAttendanceAsync(new HcmContracts.AttendanceQuery
+            {
+                Search = Search,
+                EmployeeId = employeeId,
+                WorkDate = _workDate,
+                ApprovalStatus = _approvalStatus,
+                Sort = EffectiveSort,
+                Descending = false,
+                Page = EffectivePage,
+                PageSize = 25
+            }, CancellationToken.None);
+        }
+        catch (Exception exception)
+        {
+            _error = exception.Message;
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private string PageUrl(int page) => $"/hcm/attendance?page={page}&search={Uri.EscapeDataString(Search ?? string.Empty)}&approvalStatus={_approvalStatus}&workDate={_workDate?.ToString("yyyy-MM-dd")}&sort={EffectiveSort}";
+
+    private async Task CheckIn()
+    {
+        if (!Guid.TryParse(_form.EmployeeId, out var employeeId))
+        {
+            _error = "Enter a valid employee ID (GUID).";
+            return;
+        }
+
+        _error = null;
+        _notice = null;
+        _busy = true;
+        try
+        {
+            await Hcm.CheckInAsync(new HcmContracts.CheckInRequest(employeeId, _form.WorkDate, DateTimeOffset.UtcNow), CancellationToken.None);
+            _form.EmployeeId = string.Empty;
+            _form.WorkDate = DateOnly.FromDateTime(DateTime.Today);
+            _notice = "Check-in recorded.";
+            await LoadAsync();
+        }
+        catch (HcmValidationException exception)
+        {
+            _error = string.Join(" ", exception.Errors.Values.SelectMany(messages => messages));
+        }
+        catch (Exception exception)
+        {
+            _error = exception.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task CheckOutAsync(Guid attendanceId)
+    {
+        _error = null;
+        _busy = true;
+        try
+        {
+            await Hcm.CheckOutAsync(attendanceId, DateTimeOffset.UtcNow, CancellationToken.None);
+            _notice = "Check-out recorded.";
+            await LoadAsync();
+        }
+        catch (HcmValidationException exception)
+        {
+            _error = string.Join(" ", exception.Errors.Values.SelectMany(messages => messages));
+        }
+        catch (Exception exception)
+        {
+            _error = exception.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private static string GetStatusClass(AttendanceApprovalStatus status) => status switch
+    {
+        AttendanceApprovalStatus.Finalized => "is-success",
+        AttendanceApprovalStatus.Rejected => "is-error",
+        _ => "is-warning"
+    };
+
+    private sealed class CheckinForm
+    {
+        public string EmployeeId { get; set; } = "";
+        public DateOnly WorkDate { get; set; } = DateOnly.FromDateTime(DateTime.Today);
+    }
+}

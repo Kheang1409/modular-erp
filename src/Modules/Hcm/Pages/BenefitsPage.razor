@@ -1,14 +1,230 @@
 @page "/hcm/benefits"
 @using System.Net.Http.Json
-@using Erp.Modules.Hcm.Contracts
+@using Erp.Modules.Hcm
+@using HcmContracts = Erp.Modules.Hcm.Contracts
 @using Microsoft.AspNetCore.Authorization
+@using Microsoft.AspNetCore.Components.Forms
+@using Microsoft.AspNetCore.Components.Authorization
 @attribute [Authorize(Policy = HcmPermissions.BenefitsRead)]
+@inject IHcmService Hcm
 @inject HttpClient Http
-<PageTitle>Benefits</PageTitle><article class="card entity-page module-workspace"><div class="page-heading"><div><p class="eyebrow">People operations</p><h1>Benefits</h1><p class="muted">Track employee benefit enrollment and coverage dates.</p></div></div>
-@if(_error is not null){<div class="notice notice-error" role="alert">@_error</div>}
-<AuthorizeView Context="auth0" Policy="@HcmPermissions.BenefitsManage"><section class="module-panel"><h2>Record enrollment</h2><EditForm Model="_form" OnValidSubmit="Create" FormName="benefit-create"><div class="form-grid"><label>Employee ID<InputText @bind-Value="_form.EmployeeId"/></label><label>Benefit<InputText @bind-Value="_form.Name"/></label><label>Provider<InputText @bind-Value="_form.Provider"/></label><label>Enrollment date<InputDate @bind-Value="_form.Start"/></label><label>End date<InputDate @bind-Value="_form.End"/></label></div><button type="submit" disabled="@_busy">Record benefit</button></EditForm></section></AuthorizeView>
-<section class="module-panel"><h2>Enrollments</h2>@if(_items is null){<p role="status">Loading…</p>}else if(_items.Count==0){<p class="empty-state">No enrollments.</p>}else{<div class="table-scroll" tabindex="0"><table class="data-table"><thead><tr><th>Employee</th><th>Benefit</th><th>Provider</th><th>Start</th><th>End</th><th>Status</th><th>Action</th></tr></thead><tbody>@foreach(var x in _items){<tr><td>@x.EmployeeName</td><td>@x.BenefitName</td><td>@x.Provider</td><td>@x.EnrollmentDate</td><td>@x.EndDate</td><td>@x.Status</td><td>@if(x.Status==BenefitEnrollmentStatus.Active){<AuthorizeView Context="auth0" Policy="@HcmPermissions.BenefitsManage"><button class="button button-secondary button-small" @onclick="()=>End(x)">End</button></AuthorizeView>}</td></tr>}</tbody></table></div>}</section></article>
-@code {private List<EmployeeBenefitDto>? _items;private string? _error;private bool _busy;private BenefitForm _form=new();protected override async Task OnInitializedAsync()=>await Load();private async Task Load(){try{_items=await Http.GetFromJsonAsync<List<EmployeeBenefitDto>>("api/v1/hcm/employee-benefits")??[];}catch(HttpRequestException){_error="Could not load benefits.";_items=[];}}private async Task Create(){if(!Guid.TryParse(_form.EmployeeId,out var id)){_error="Enter a valid employee ID.";return;}await Mutate(()=>Http.PostAsJsonAsync("api/v1/hcm/employee-benefits",new CreateEmployeeBenefitRequest(id,_form.Name,_form.Provider,_form.Start,_form.End)));}private async Task End(EmployeeBenefitDto x)=>await Mutate(()=>Http.PutAsJsonAsync($"api/v1/hcm/employee-benefits/{x.Id}",new UpdateEmployeeBenefitRequest(x.BenefitName,x.Provider,x.EnrollmentDate,DateOnly.FromDateTime(DateTime.Today),BenefitEnrollmentStatus.Ended)));private async Task Mutate(Func<Task<HttpResponseMessage>> action){_busy=true;_error=null;try{using var response=await action();if(!response.IsSuccessStatusCode){_error="The change was rejected.";return;}await Load();}catch(HttpRequestException){_error="Could not save the change.";}finally{_busy=false;}}private sealed class BenefitForm{public string EmployeeId{get;set;}="";public string? Name{get;set;}public string? Provider{get;set;}public DateOnly Start{get;set;}=DateOnly.FromDateTime(DateTime.Today);public DateOnly? End{get;set;}}}
+@inject NavigationManager Navigation
 
+<PageTitle>Benefits</PageTitle>
+<article class="card entity-page module-workspace">
+    <div class="page-heading">
+        <div><p class="eyebrow">People operations</p><h1>Benefits</h1><p class="muted">Track employee benefit enrollment and coverage dates.</p></div>
+    </div>
 
+    @if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
 
+    <AuthorizeView Policy="@HcmPermissions.BenefitsManage" Context="auth">
+        <Authorized>
+            <section class="module-panel master-data-import" aria-labelledby="benefit-create-heading">
+                <div class="section-heading"><div><p class="eyebrow">Record enrollment</p><h2 id="benefit-create-heading">Add benefit enrollment</h2></div></div>
+                <EditForm Model="_form" OnValidSubmit="Create" FormName="benefit-create">
+                    <div class="form-grid">
+                        <label><span>Employee</span><InputText @bind-Value="_form.EmployeeId" placeholder="Employee ID (GUID)" /></label>
+                        <label><span>Benefit name</span><InputText @bind-Value="_form.Name" /></label>
+                        <label><span>Provider</span><InputText @bind-Value="_form.Provider" /></label>
+                        <label><span>Enrollment date</span><InputDate @bind-Value="_form.Start" /></label>
+                        <label><span>End date (optional)</span><InputDate @bind-Value="_form.End" /></label>
+                    </div>
+                    <button type="submit" disabled="@_busy">@(_busy ? "Recording..." : "Record benefit")</button>
+                </EditForm>
+            </section>
+        </Authorized>
+    </AuthorizeView>
+
+    <EditForm Model="this" OnSubmit="SearchAsync" FormName="benefit-search" class="filter-bar">
+        <label class="filter-search"><span>Search benefits</span><InputText @bind-Value="Search" placeholder="Employee name, benefit name, or provider" /></label>
+        <label><span>Status</span><InputSelect @bind-Value="_status"><option value="">All statuses</option><option value="Active">Active</option><option value="Ended">Ended</option></InputSelect></label>
+        <label><span>Sort by</span><InputSelect @bind-Value="Sort"><option value="benefitName">Benefit name</option><option value="provider">Provider</option><option value="enrollmentDate">Enrollment date</option><option value="created">Recently added</option></InputSelect></label>
+        <button type="submit">Apply filters</button>
+    </EditForm>
+
+    @if (_loading) { <div class="loading-state" role="status">Loading benefits...</div> }
+    else if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+    else if (_page is null || _page.Items.Count == 0)
+    {
+        <div class="empty-state"><h2>No benefit enrollments found</h2><p>Adjust the filters or record the first enrollment.</p></div>
+    }
+    else
+    {
+        <div class="list-meta"><strong>@_page.Total enrollment@(_page.Total == 1 ? "" : "s")</strong><span>Showing @_page.Items.Count on page @_page.Page</span></div>
+        <div class="table-scroll" tabindex="0">
+            <table class="data-table">
+                <thead><tr><th scope="col">Employee</th><th scope="col">Benefit</th><th scope="col">Provider</th><th scope="col">Start</th><th scope="col">End</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+                <tbody>
+                    @foreach (var benefit in _page.Items)
+                    {
+                        <tr>
+                            <td data-label="Employee">@benefit.EmployeeName</td>
+                            <td data-label="Benefit">@benefit.BenefitName</td>
+                            <td data-label="Provider">@benefit.Provider</td>
+                            <td data-label="Start">@benefit.EnrollmentDate.ToString("yyyy-MM-dd")</td>
+                            <td data-label="End">@(benefit.EndDate?.ToString("yyyy-MM-dd") ?? "â€”")</td>
+                            <td data-label="Status"><span class="status-badge @(benefit.Status == BenefitEnrollmentStatus.Active ? "is-success" : "is-neutral")">@benefit.Status</span></td>
+                            <td data-label="Actions"><AuthorizeView Policy="@HcmPermissions.BenefitsManage" Context="auth">
+                                <Authorized>
+                                    @if (benefit.Status == BenefitEnrollmentStatus.Active)
+                                    {
+                                        <button type="button" class="button button-secondary button-small" disabled="@_busy" @onclick="() => EndAsync(benefit)">End</button>
+                                    }
+                                </Authorized>
+                            </AuthorizeView></td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+        <div class="list-footer">
+            <nav aria-label="Benefit pages" class="pager">
+                <a class="button button-secondary button-small @(EffectivePage <= 1 ? "is-disabled" : null)" aria-disabled="@(EffectivePage <= 1)" href="@(EffectivePage > 1 ? PageUrl(EffectivePage - 1) : null)">Previous</a>
+                <span>Page @EffectivePage of @TotalPages</span>
+                <a class="button button-secondary button-small @(EffectivePage >= TotalPages ? "is-disabled" : null)" aria-disabled="@(EffectivePage >= TotalPages)" href="@(EffectivePage < TotalPages ? PageUrl(EffectivePage + 1) : null)">Next</a>
+            </nav>
+        </div>
+    }
+</article>
+
+@code {
+    [SupplyParameterFromQuery] public string? Search { get; set; }
+    [SupplyParameterFromQuery(Name = "employeeId")] public string? EmployeeIdQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "status")] public string? StatusQuery { get; set; }
+    [SupplyParameterFromQuery] public string? Sort { get; set; } = "benefitName";
+    [SupplyParameterFromQuery] public int Page { get; set; } = 1;
+
+    private HcmContracts.BenefitPage? _page;
+    private BenefitEnrollmentStatus? _status;
+    private bool _loading;
+    private string? _error;
+    private bool _busy;
+
+    private readonly BenefitForm _form = new();
+
+    private static readonly string[] AllowedSorts = ["benefitName", "provider", "enrollmentDate", "created"];
+
+    private int EffectivePage => Math.Max(1, Page);
+    private string EffectiveSort => AllowedSorts.Contains(Sort, StringComparer.OrdinalIgnoreCase) ? Sort! : "benefitName";
+    private int TotalPages => Math.Max(1, (int)Math.Ceiling((_page?.Total ?? 0) / (double)(_page?.PageSize ?? 25)));
+
+    protected override async Task OnParametersSetAsync()
+    {
+        Search = string.IsNullOrWhiteSpace(Search) ? null : Search.Trim();
+        _status = Enum.TryParse<BenefitEnrollmentStatus>(StatusQuery?.Trim(), true, out var status) ? status : null;
+        Sort = EffectiveSort;
+        await LoadAsync();
+    }
+
+    private async Task SearchAsync()
+    {
+        var url = $"/hcm/benefits?page=1&search={Uri.EscapeDataString(Search ?? string.Empty)}&status={_status}&sort={EffectiveSort}";
+        Navigation.NavigateTo(url);
+        await Task.CompletedTask;
+    }
+
+    private async Task LoadAsync()
+    {
+        _loading = true;
+        _error = null;
+        try
+        {
+            Guid? employeeId = null;
+            if (!string.IsNullOrWhiteSpace(EmployeeIdQuery) && Guid.TryParse(EmployeeIdQuery, out var parsed))
+            {
+                employeeId = parsed;
+            }
+
+            _page = await Hcm.SearchBenefitsAsync(new HcmContracts.BenefitQuery
+            {
+                Search = Search,
+                EmployeeId = employeeId,
+                Status = _status,
+                Sort = EffectiveSort,
+                Descending = false,
+                Page = EffectivePage,
+                PageSize = 25
+            }, CancellationToken.None);
+        }
+        catch (Exception exception)
+        {
+            _error = exception.Message;
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private string PageUrl(int page) => $"/hcm/benefits?page={page}&search={Uri.EscapeDataString(Search ?? string.Empty)}&status={_status}&sort={EffectiveSort}";
+
+    private async Task Create()
+    {
+        if (!Guid.TryParse(_form.EmployeeId, out var employeeId))
+        {
+            _error = "Enter a valid employee ID (GUID).";
+            return;
+        }
+
+        _error = null;
+        _busy = true;
+        try
+        {
+            await Hcm.CreateBenefitAsync(new HcmContracts.CreateEmployeeBenefitRequest(employeeId, _form.Name, _form.Provider, _form.Start, _form.End), CancellationToken.None);
+            _form.Name = _form.Provider = _form.EmployeeId = string.Empty;
+            _form.Start = DateOnly.FromDateTime(DateTime.Today);
+            _form.End = null;
+            await LoadAsync();
+        }
+        catch (HcmValidationException exception)
+        {
+            _error = string.Join(" ", exception.Errors.Values.SelectMany(messages => messages));
+        }
+        catch (Exception exception)
+        {
+            _error = exception.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task EndAsync(EmployeeBenefitDto benefit)
+    {
+        _error = null;
+        _busy = true;
+        try
+        {
+            await Hcm.UpdateBenefitAsync(benefit.Id,
+                new HcmContracts.UpdateEmployeeBenefitRequest(benefit.BenefitName, benefit.Provider, benefit.EnrollmentDate, DateOnly.FromDateTime(DateTime.Today), BenefitEnrollmentStatus.Ended), CancellationToken.None);
+            await LoadAsync();
+        }
+        catch (HcmValidationException exception)
+        {
+            _error = string.Join(" ", exception.Errors.Values.SelectMany(messages => messages));
+        }
+        catch (HcmConcurrencyException exception)
+        {
+            _error = exception.Message;
+        }
+        catch (Exception exception)
+        {
+            _error = exception.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private sealed class BenefitForm
+    {
+        public string EmployeeId { get; set; } = "";
+        public string? Name { get; set; }
+        public string? Provider { get; set; }
+        public DateOnly Start { get; set; } = DateOnly.FromDateTime(DateTime.Today);
+        public DateOnly? End { get; set; }
+    }
+}

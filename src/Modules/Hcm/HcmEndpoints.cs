@@ -15,9 +15,13 @@ internal static class HcmEndpoints
     {
         var group = endpoints.MapGroup("/api/v1/hcm").WithTags("Human Capital Management");
         group.MapGet("/employees", ListEmployees)
-            .WithName("ListHcmEmployees").WithSummary("List employee records")
+            .WithName("ListHcmEmployees").WithSummary("List employee records (legacy, max 200)")
             .WithDescription("Returns at most 200 employees from the active tenant and company.")
             .Produces<IReadOnlyList<EmployeeDto>>().RequirePermission(HcmPermissions.Read);
+        group.MapGet("/employees/search", SearchEmployees)
+            .WithName("SearchHcmEmployees").WithSummary("Search employees with pagination")
+            .WithDescription("Returns paginated employee records with filtering and sorting.")
+            .Produces<EmployeePage>().RequirePermission(HcmPermissions.Read);
         group.MapGet("/employees/{id:guid}", GetEmployee)
             .WithName("GetHcmEmployee").WithSummary("Get an employee record")
             .WithDescription("Returns an employee visible to the active tenant and company.")
@@ -40,9 +44,13 @@ internal static class HcmEndpoints
         group.MapPost("/employees/import", ImportEmployees).Accepts<IFormFile>("multipart/form-data")
             .WithName("ImportHcmEmployees").RequirePermission(HcmPermissions.Manage);
         group.MapGet("/leave-requests", ListLeaveRequests)
-            .WithName("ListHcmLeaveRequests").WithSummary("List leave requests")
+            .WithName("ListHcmLeaveRequests").WithSummary("List leave requests (legacy, max 200)")
             .WithDescription("Returns leave requests visible to the active tenant and company, optionally filtered by employee.")
             .Produces<IReadOnlyList<LeaveRequestDto>>().RequirePermission(HcmPermissions.Read);
+        group.MapGet("/leave-requests/search", SearchLeaveRequests)
+            .WithName("SearchHcmLeaveRequests").WithSummary("Search leave requests with pagination")
+            .WithDescription("Returns paginated leave requests with filtering and sorting.")
+            .Produces<LeaveRequestPage>().RequirePermission(HcmPermissions.Read);
         group.MapGet("/leave-requests/{id:guid}", GetLeaveRequest)
             .WithName("GetHcmLeaveRequest").WithSummary("Get a leave request")
             .WithDescription("Returns one leave request visible to the active tenant and company.")
@@ -61,9 +69,13 @@ internal static class HcmEndpoints
             .Produces(StatusCodes.Status409Conflict)
             .RequirePermission(HcmPermissions.ApproveLeave);
         group.MapGet("/attendance", ListAttendance)
-            .WithName("ListHcmAttendance").WithSummary("List attendance records")
+            .WithName("ListHcmAttendance").WithSummary("List attendance records (legacy, max 200)")
             .WithDescription("Returns attendance visible to the active tenant and company.")
             .Produces<IReadOnlyList<AttendanceRecordDto>>().RequirePermission(HcmPermissions.Read);
+        group.MapGet("/attendance/search", SearchAttendance)
+            .WithName("SearchHcmAttendance").WithSummary("Search attendance with pagination")
+            .WithDescription("Returns paginated attendance records with filtering and sorting.")
+            .Produces<AttendancePage>().RequirePermission(HcmPermissions.Read);
         group.MapGet("/attendance/{id:guid}", GetAttendance)
             .WithName("GetHcmAttendance").WithSummary("Get an attendance record")
             .WithDescription("Returns one attendance record visible to the active tenant and company.")
@@ -90,9 +102,13 @@ internal static class HcmEndpoints
             .Produces<AttendanceRecordDto>(StatusCodes.Status201Created).ProducesValidationProblem()
             .Produces(StatusCodes.Status409Conflict).RequirePermission(HcmPermissions.AttendanceApprove);
         group.MapGet("/employee-benefits", ListBenefits)
-            .WithName("ListHcmBenefits").WithSummary("List employee benefit enrollments")
+            .WithName("ListHcmBenefits").WithSummary("List employee benefit enrollments (legacy, max 200)")
             .WithDescription("Returns benefit enrollment records visible to the active tenant and company.")
             .Produces<IReadOnlyList<EmployeeBenefitDto>>().RequirePermission(HcmPermissions.BenefitsRead);
+        group.MapGet("/employee-benefits/search", SearchBenefits)
+            .WithName("SearchHcmBenefits").WithSummary("Search employee benefits with pagination")
+            .WithDescription("Returns paginated benefit enrollments with filtering and sorting.")
+            .Produces<BenefitPage>().RequirePermission(HcmPermissions.BenefitsRead);
         group.MapGet("/employee-benefits/{id:guid}", GetBenefit)
             .WithName("GetHcmBenefit").WithSummary("Get an employee benefit enrollment")
             .WithDescription("Returns one benefit enrollment visible to the active tenant and company.")
@@ -110,9 +126,13 @@ internal static class HcmEndpoints
             .Produces(StatusCodes.Status409Conflict)
             .RequirePermission(HcmPermissions.BenefitsManage);
         group.MapGet("/training-records", ListTrainingRecords)
-            .WithName("ListHcmTrainingRecords").WithSummary("List completed employee training")
+            .WithName("ListHcmTrainingRecords").WithSummary("List completed employee training (legacy, max 200)")
             .WithDescription("Returns training records visible to the active tenant and company.")
             .Produces<IReadOnlyList<TrainingRecordDto>>().RequirePermission(HcmPermissions.TrainingRead);
+        group.MapGet("/training-records/search", SearchTrainingRecords)
+            .WithName("SearchHcmTrainingRecords").WithSummary("Search training records with pagination")
+            .WithDescription("Returns paginated training records with filtering and sorting.")
+            .Produces<TrainingPage>().RequirePermission(HcmPermissions.TrainingRead);
         group.MapGet("/training-records/{id:guid}", GetTrainingRecord)
             .WithName("GetHcmTrainingRecord").WithSummary("Get a completed training record")
             .Produces<TrainingRecordDto>().Produces(StatusCodes.Status404NotFound)
@@ -129,10 +149,14 @@ internal static class HcmEndpoints
             .Produces(StatusCodes.Status409Conflict)
             .RequirePermission(HcmPermissions.TrainingManage);
         group.MapGet("/performance-reviews", ListPerformanceReviews)
-            .WithName("ListHcmPerformanceReviews").WithSummary("List confidential performance reviews")
+            .WithName("ListHcmPerformanceReviews").WithSummary("List confidential performance reviews (legacy, max 200)")
             .WithDescription("Returns narrative reviews visible to the active tenant and company.")
             .Produces<IReadOnlyList<PerformanceReviewDto>>()
             .RequirePermission(HcmPermissions.PerformanceReviewsRead);
+        group.MapGet("/performance-reviews/search", SearchPerformanceReviews)
+            .WithName("SearchHcmPerformanceReviews").WithSummary("Search performance reviews with pagination")
+            .WithDescription("Returns paginated performance reviews with filtering and sorting.")
+            .Produces<PerformanceReviewPage>().RequirePermission(HcmPermissions.PerformanceReviewsRead);
         group.MapGet("/performance-reviews/{id:guid}", GetPerformanceReview)
             .WithName("GetHcmPerformanceReview").WithSummary("Get a confidential performance review")
             .Produces<PerformanceReviewDto>().Produces(StatusCodes.Status404NotFound)
@@ -184,6 +208,9 @@ internal static class HcmEndpoints
         group.MapGet("/payroll/compensation", ListCompensation)
             .WithName("ListHcmPayrollCompensation").WithSummary("List effective-dated employee compensation")
             .RequirePermission(HcmPermissions.PayrollRead);
+        group.MapGet("/payroll/compensation/search", SearchCompensation)
+            .WithName("SearchHcmPayrollCompensation").WithSummary("Search employee compensation with pagination")
+            .Produces<CompensationPage>().RequirePermission(HcmPermissions.PayrollRead);
         group.MapPost("/payroll/compensation", AddCompensation)
             .WithName("AddHcmPayrollCompensation").WithSummary("Add an effective-dated employee compensation version")
             .Produces<EmployeeCompensationDto>(StatusCodes.Status201Created).ProducesValidationProblem()
@@ -198,22 +225,22 @@ internal static class HcmEndpoints
         group.MapPost("/payroll-runs/{id:guid}/submit", SubmitPayrollRun)
             .WithName("SubmitHcmPayrollRun").WithSummary("Validate and submit a payroll run for approval")
             .RequirePermission(HcmPermissions.PayrollManage);
-        group.MapPost("/payroll-runs/{id:guid}/approve", (Guid id, PayrollReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-runs/{id:guid}/approve", (Guid id, [FromBody] PayrollReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.ReviewPayrollRunAsync(id, true, request, token)))
             .WithName("ApproveHcmPayrollRun").WithSummary("Approve a submitted payroll run")
             .RequirePermission(HcmPermissions.PayrollApprove);
-        group.MapPost("/payroll-runs/{id:guid}/reject", (Guid id, PayrollReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-runs/{id:guid}/reject", (Guid id, [FromBody] PayrollReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.ReviewPayrollRunAsync(id, false, request, token)))
             .WithName("RejectHcmPayrollRun").WithSummary("Reject a submitted payroll run with a reason")
             .RequirePermission(HcmPermissions.PayrollApprove);
         group.MapGet("/payroll-runs/{id:guid}/approval-history", (Guid id, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.GetPayrollApprovalHistoryAsync(id, token)))
             .WithName("GetHcmPayrollApprovalHistory").RequirePermission(HcmPermissions.PayrollRead);
-        group.MapPost("/payroll-runs/{id:guid}/post", (Guid id, PayrollPostingRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-runs/{id:guid}/post", (Guid id, [FromBody] PayrollPostingRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.PostPayrollRunAsync(id, request, token)))
             .WithName("PostHcmPayrollRun").WithSummary("Create and post the approved payroll journal through Accounting")
             .RequirePermission(HcmPermissions.PayrollApprove);
-        group.MapPost("/payroll-runs/{id:guid}/reverse", (Guid id, PayrollReversalRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-runs/{id:guid}/reverse", (Guid id, [FromBody] PayrollReversalRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.ReversePayrollRunAsync(id, request, token)))
             .WithName("ReverseHcmPayrollRun").WithSummary("Reverse posted payroll through an Accounting compensating journal")
             .Produces<PayrollReversalDto>().ProducesValidationProblem().Produces(StatusCodes.Status409Conflict)
@@ -227,36 +254,39 @@ internal static class HcmEndpoints
         group.MapGet("/payroll-runs/{id:guid}/reconciliation", (Guid id, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.ReconcilePayrollRunAsync(id, token)))
             .RequirePermission(HcmPermissions.PayrollRead);
-        group.MapPost("/payroll/account-mappings", (PayrollAccountMappingRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll/account-mappings", ([FromBody] PayrollAccountMappingRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.SavePayrollAccountMappingAsync(request, token)))
             .RequirePermission(HcmPermissions.PayrollManage);
         group.MapGet("/payroll-adjustments", (Guid? payrollRunId, Guid? employeeId, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.ListPayrollAdjustmentsAsync(payrollRunId, employeeId, token)))
             .RequirePermission(HcmPermissions.PayrollRead);
+        group.MapGet("/payroll-adjustments/search", SearchPayrollAdjustments)
+            .WithName("SearchHcmPayrollAdjustments").WithSummary("Search payroll adjustments with pagination")
+            .Produces<PayrollAdjustmentPage>().RequirePermission(HcmPermissions.PayrollRead);
         group.MapGet("/payroll-adjustments/{id:guid}", async (Guid id, [FromServices] IHcmService service, CancellationToken token) =>
                 await service.GetPayrollAdjustmentAsync(id, token) is { } result ? Results.Ok(result) : Results.NotFound())
             .RequirePermission(HcmPermissions.PayrollRead);
-        group.MapPost("/payroll-adjustments", (PayrollAdjustmentRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-adjustments", ([FromBody] PayrollAdjustmentRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.CreatePayrollAdjustmentAsync(request, token), "/api/v1/hcm/payroll-adjustments"))
             .Produces<PayrollAdjustmentDto>(StatusCodes.Status201Created).ProducesValidationProblem()
             .RequirePermission(HcmPermissions.PayrollAdjust);
-        group.MapPost("/payroll-adjustments/recalculate", (PayrollRecalculatedAdjustmentRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-adjustments/recalculate", ([FromBody] PayrollRecalculatedAdjustmentRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.CreateRecalculatedPayrollAdjustmentAsync(request, token), "/api/v1/hcm/payroll-adjustments"))
             .Produces<PayrollAdjustmentDto>(StatusCodes.Status201Created).ProducesValidationProblem()
             .RequirePermission(HcmPermissions.PayrollAdjust);
-        group.MapPost("/payroll-adjustments/{id:guid}/submit", (Guid id, PayrollAdjustmentReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-adjustments/{id:guid}/submit", (Guid id, [FromBody] PayrollAdjustmentReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.SubmitPayrollAdjustmentAsync(id, request, token)))
             .RequirePermission(HcmPermissions.PayrollAdjust);
-        group.MapPost("/payroll-adjustments/{id:guid}/approve", (Guid id, PayrollAdjustmentReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-adjustments/{id:guid}/approve", (Guid id, [FromBody] PayrollAdjustmentReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.ReviewPayrollAdjustmentAsync(id, true, request, token)))
             .RequirePermission(HcmPermissions.PayrollApprove);
-        group.MapPost("/payroll-adjustments/{id:guid}/reject", (Guid id, PayrollAdjustmentReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-adjustments/{id:guid}/reject", (Guid id, [FromBody] PayrollAdjustmentReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.ReviewPayrollAdjustmentAsync(id, false, request, token)))
             .RequirePermission(HcmPermissions.PayrollApprove);
-        group.MapPost("/payroll-adjustments/{id:guid}/post", (Guid id, PayrollAdjustmentPostingRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-adjustments/{id:guid}/post", (Guid id, [FromBody] PayrollAdjustmentPostingRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.PostPayrollAdjustmentAsync(id, request, token)))
             .RequirePermission(HcmPermissions.PayrollApprove);
-        group.MapPost("/payroll-adjustments/{id:guid}/reverse", (Guid id, PayrollAdjustmentReversalRequest request, [FromServices] IHcmService service, CancellationToken token) =>
+        group.MapPost("/payroll-adjustments/{id:guid}/reverse", (Guid id, [FromBody] PayrollAdjustmentReversalRequest request, [FromServices] IHcmService service, CancellationToken token) =>
                 Execute(() => service.ReversePayrollAdjustmentAsync(id, request, token)))
             .RequirePermission(HcmPermissions.PayrollApprove);
         group.MapGet("/payroll-adjustments/{id:guid}/history", (Guid id, [FromServices] IHcmService service, CancellationToken token) =>
@@ -353,6 +383,17 @@ internal static class HcmEndpoints
 
     private static Task<IResult> ListCompensation(Guid? employeeId, [FromServices] IHcmService service,
         CancellationToken token) => Execute(() => service.ListCompensationAsync(employeeId, token));
+
+    private static Task<IResult> SearchCompensation(
+        string? search,
+        Guid? employeeId,
+        [FromServices] IHcmService service,
+        string sort = "effectiveFrom",
+        bool descending = false,
+        int page = 1,
+        int pageSize = 25,
+        CancellationToken token = default) =>
+        Execute(() => service.SearchCompensationAsync(new CompensationQuery(search, employeeId, page < 1 ? 1 : page, pageSize < 1 ? 25 : pageSize) { Sort = sort, Descending = descending }, token));
 
     private static Task<IResult> ListPayrollEmployees(string? search, [FromServices] IHcmService service,
         CancellationToken token) => Execute(() => service.ListEmployeesAsync(search, token));
@@ -472,6 +513,89 @@ internal static class HcmEndpoints
     private static Task<IResult> UpdatePerformanceReview(
         Guid id, UpdatePerformanceReviewRequest request, [FromServices] IHcmService service, CancellationToken token) =>
         Execute(() => service.UpdatePerformanceReviewAsync(id, request, token));
+
+    private static Task<IResult> SearchEmployees(
+        string? search,
+        EmployeeStatus? status,
+        [FromServices] IHcmService service,
+        string sort = "fullName",
+        bool descending = false,
+        int page = 1,
+        int pageSize = 25,
+        CancellationToken token = default) =>
+        Execute(() => service.SearchEmployeesAsync(new EmployeeQuery(search, status, page < 1 ? 1 : page, pageSize < 1 ? 25 : pageSize) { Sort = sort, Descending = descending }, token));
+
+    private static Task<IResult> SearchLeaveRequests(
+        string? search,
+        Guid? employeeId,
+        LeaveRequestStatus? status,
+        [FromServices] IHcmService service,
+        string sort = "startDate",
+        bool descending = false,
+        int page = 1,
+        int pageSize = 25,
+        CancellationToken token = default) =>
+        Execute(() => service.SearchLeaveRequestsAsync(new LeaveRequestQuery(search, employeeId, status, page < 1 ? 1 : page, pageSize < 1 ? 25 : pageSize) { Sort = sort, Descending = descending }, token));
+
+    private static Task<IResult> SearchAttendance(
+        string? search,
+        Guid? employeeId,
+        DateOnly? workDate,
+        AttendanceApprovalStatus? approvalStatus,
+        [FromServices] IHcmService service,
+        string sort = "workDate",
+        bool descending = false,
+        int page = 1,
+        int pageSize = 25,
+        CancellationToken token = default) =>
+        Execute(() => service.SearchAttendanceAsync(new AttendanceQuery(search, employeeId, workDate, approvalStatus, page < 1 ? 1 : page, pageSize < 1 ? 25 : pageSize) { Sort = sort, Descending = descending }, token));
+
+    private static Task<IResult> SearchBenefits(
+        string? search,
+        Guid? employeeId,
+        BenefitEnrollmentStatus? status,
+        [FromServices] IHcmService service,
+        string sort = "benefitName",
+        bool descending = false,
+        int page = 1,
+        int pageSize = 25,
+        CancellationToken token = default) =>
+        Execute(() => service.SearchBenefitsAsync(new BenefitQuery(search, employeeId, status, page < 1 ? 1 : page, pageSize < 1 ? 25 : pageSize) { Sort = sort, Descending = descending }, token));
+
+    private static Task<IResult> SearchTrainingRecords(
+        string? search,
+        Guid? employeeId,
+        [FromServices] IHcmService service,
+        string sort = "title",
+        bool descending = false,
+        int page = 1,
+        int pageSize = 25,
+        CancellationToken token = default) =>
+        Execute(() => service.SearchTrainingRecordsAsync(new TrainingQuery(search, employeeId, page < 1 ? 1 : page, pageSize < 1 ? 25 : pageSize) { Sort = sort, Descending = descending }, token));
+
+    private static Task<IResult> SearchPerformanceReviews(
+        string? search,
+        Guid? employeeId,
+        [FromServices] IHcmService service,
+        string sort = "periodStart",
+        bool descending = false,
+        int page = 1,
+        int pageSize = 25,
+        CancellationToken token = default) =>
+        Execute(() => service.SearchPerformanceReviewsAsync(new PerformanceReviewQuery(search, employeeId, page < 1 ? 1 : page, pageSize < 1 ? 25 : pageSize) { Sort = sort, Descending = descending }, token));
+
+    private static Task<IResult> SearchPayrollAdjustments(
+        string? search,
+        Guid? payrollRunId,
+        Guid? employeeId,
+        PayrollAdjustmentStatus? status,
+        [FromServices] IHcmService service,
+        string sort = "createdAt",
+        bool descending = false,
+        int page = 1,
+        int pageSize = 25,
+        CancellationToken token = default) =>
+        Execute(() => service.SearchPayrollAdjustmentsAsync(new PayrollAdjustmentQuery(search, payrollRunId, employeeId, status, page < 1 ? 1 : page, pageSize < 1 ? 25 : pageSize) { Sort = sort, Descending = descending }, token));
 
     private static async Task<IResult> Execute<T>(Func<Task<T>> action, string? location = null)
     {
