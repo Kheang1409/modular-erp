@@ -15,9 +15,19 @@ public sealed class PurchasingModule : IErpModule
     public ModuleManifest Manifest { get; } = new("erp.purchasing", "Purchasing", "0.1.0", "Tenant-safe purchase orders, supplier sourcing, and contract workflow.", "ERP Community", "Apache-2.0", "0.1.0", [new("erp.contacts", ">=0.1.0 <1.0.0"), new("erp.products", ">=0.1.0 <1.0.0")], [PurchasingPermissions.Read, PurchasingPermissions.Manage, PurchasingPermissions.Approve, PurchasingPermissions.Cancel, PurchasingPermissions.Archive, PurchasingPermissions.SupplierContractRead, PurchasingPermissions.SupplierContractManage, PurchasingPermissions.SupplierEvaluationRead, PurchasingPermissions.SupplierEvaluate]); public Assembly ComponentAssembly => typeof(PurchasingModule).Assembly;
     public void ConfigureServices(IServiceCollection s, IConfiguration c)
     {
-        s.AddDbContext<PurchasingDbContext>((provider, options) => options.UseNpgsql(
-            provider.GetRequiredService<IRelationalDatabaseSession>().Connection,
-            postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "purchasing")));
+        var connectionString = c.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+        s.AddDbContextPool<PurchasingDbContext>((provider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "purchasing"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        s.AddPooledDbContextFactory<PurchasingDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "purchasing"));
+            options.EnableSensitiveDataLogging(false);
+        });
         s.AddScoped<IPurchaseOrderService, PurchaseOrderService>(); s.AddScoped<IPurchaseOrderDirectory, PurchaseOrderDirectory>();
         s.AddScoped<IPurchaseOrderFulfillmentStatusWriter, PurchaseOrderFulfillmentStatusWriter>();
         s.AddScoped<ISupplierSourcingService, SupplierSourcingService>();

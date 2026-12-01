@@ -1,9 +1,13 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using Erp.Abstractions.Auditing;
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Persistence;
+using Erp.Abstractions.Observability;
 using Erp.Modules.Contacts.Contracts;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 
 namespace Erp.Modules.Purchasing;
@@ -26,21 +30,41 @@ public sealed class SupplierSourcingService(
     ICompanyContext company,
     IClock clock,
     IAuditLogWriter audit,
-    IBusinessTransactionCoordinator transactions) : ISupplierSourcingService
+    IBusinessTransactionCoordinator transactions,
+    ILogger<SupplierSourcingService> logger) : ISupplierSourcingService
 {
-    public async Task<IReadOnlyList<SupplierContractDto>> ContractsAsync(CancellationToken cancellationToken) =>
-        (await database.SupplierContracts.AsNoTracking().OrderBy(x => x.SupplierName).ThenBy(x => x.EndsOn)
-            .ToListAsync(cancellationToken)).Select(ContractDto).ToArray();
+    public async Task<IReadOnlyList<SupplierContractDto>> ContractsAsync(CancellationToken cancellationToken)
+    {
+        using var activity = ActivitySources.Purchasing.StartActivity("Purchasing.Contracts.List", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "purchasing");
+        activity?.SetTag("erp.operation", "contracts_list");
 
-    public async Task<SupplierContractDto?> ContractAsync(Guid id, CancellationToken cancellationToken) =>
-        await database.SupplierContracts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken) is { } contract
+        return (await database.SupplierContracts.AsNoTracking().OrderBy(x => x.SupplierName).ThenBy(x => x.EndsOn)
+            .ToListAsync(cancellationToken)).Select(ContractDto).ToArray();
+    }
+
+    public async Task<SupplierContractDto?> ContractAsync(Guid id, CancellationToken cancellationToken)
+    {
+        using var activity = ActivitySources.Purchasing.StartActivity("Purchasing.Contracts.Get", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "purchasing");
+        activity?.SetTag("erp.operation", "contracts_get");
+        activity?.SetTag("erp.contract_id", id.ToString());
+
+        return await database.SupplierContracts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken) is { } contract
             ? ContractDto(contract)
             : null;
+    }
 
     public async Task<SupplierContractDto> CreateContractAsync(SupplierContractRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Purchasing.StartActivity("Purchasing.Contracts.Create", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "purchasing");
+        activity?.SetTag("erp.operation", "contracts_create");
+        activity?.SetTag("erp.supplier_id", request.SupplierId.ToString());
+
         ValidateContract(request);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<PurchasingDbContext>();
         var supplier = await SupplierAsync(request.SupplierId, cancellationToken);
         var currency = NormalizeCurrency(request.CurrencyCode);
         var now = clock.UtcNow;
@@ -62,10 +86,18 @@ public sealed class SupplierSourcingService(
             UpdatedAtUtc = now,
             ConcurrencyStamp = Stamp()
         };
-        database.SupplierContracts.Add(contract);
-        await SaveAsync(cancellationToken);
+        txDb.SupplierContracts.Add(contract);
+        await SaveAsync(txDb, cancellationToken);
         await AuditAsync("purchasing.supplier_contract.created", contract, cancellationToken);
         var result = ContractDto(contract);
+
+        activity?.SetTag("erp.contract_id", contract.Id.ToString());
+        activity?.SetTag("erp.contract_number", contract.ContractNumber);
+
+        var userId = User();
+        PurchasingLog.SupplierContractCreated(logger, contract.Id, supplier.Id, contract.ContractNumber);
+        PurchasingMetrics.SupplierContractsCreated.Add(1);
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
@@ -73,8 +105,15 @@ public sealed class SupplierSourcingService(
     public async Task<SupplierContractDto> TransitionContractAsync(
         Guid id, SupplierContractState target, SupplierContractActionRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Purchasing.StartActivity("Purchasing.Contracts.Transition", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "purchasing");
+        activity?.SetTag("erp.operation", "contracts_transition");
+        activity?.SetTag("erp.contract_id", id.ToString());
+        activity?.SetTag("erp.target_state", target.ToString());
+
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var contract = await database.SupplierContracts.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+        var txDb = transaction.GetEnlistedContext<PurchasingDbContext>();
+        var contract = await txDb.SupplierContracts.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
             ?? throw new KeyNotFoundException();
         if (!StringComparer.Ordinal.Equals(contract.ConcurrencyStamp, request.ConcurrencyStamp))
             throw new PurchasingConcurrencyException();
@@ -87,34 +126,61 @@ public sealed class SupplierSourcingService(
         if (!allowed) throw Error("state", $"Cannot move supplier contract from {contract.State} to {target}.");
         if (target == SupplierContractState.Active && contract.EndsOn < DateOnly.FromDateTime(clock.UtcNow.UtcDateTime))
             throw Error("endsOn", "An expired supplier contract cannot be activated.");
+        var fromState = contract.State;
         contract.State = target;
         contract.UpdatedAtUtc = clock.UtcNow;
         contract.TerminatedAtUtc = target == SupplierContractState.Terminated ? clock.UtcNow : null;
         contract.ConcurrencyStamp = Stamp();
-        await SaveAsync(cancellationToken);
+        await SaveAsync(txDb, cancellationToken);
         await AuditAsync($"purchasing.supplier_contract.{target.ToString().ToLowerInvariant()}", contract, cancellationToken);
         var result = ContractDto(contract);
+
+        activity?.SetTag("erp.from_state", fromState.ToString());
+        activity?.SetTag("erp.to_state", target.ToString());
+
+        var userId = User();
+        PurchasingLog.SupplierContractStateChanged(logger, id, fromState.ToString(), target.ToString(), userId);
+        PurchasingMetrics.SupplierContractsStateChanged.Add(1);
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
     public async Task<IReadOnlyList<SupplierEvaluationDto>> EvaluationsAsync(Guid? supplierId, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Purchasing.StartActivity("Purchasing.Evaluations.List", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "purchasing");
+        activity?.SetTag("erp.operation", "evaluations_list");
+        if (supplierId.HasValue) activity?.SetTag("erp.supplier_id", supplierId.Value.ToString());
+
         var query = database.SupplierEvaluations.AsNoTracking();
         if (supplierId.HasValue) query = query.Where(x => x.SupplierId == supplierId.Value);
         return (await query.OrderByDescending(x => x.AssessedOn).ThenByDescending(x => x.CreatedAtUtc)
             .Take(500).ToListAsync(cancellationToken)).Select(EvaluationDto).ToArray();
     }
 
-    public async Task<SupplierEvaluationDto?> EvaluationAsync(Guid id, CancellationToken cancellationToken) =>
-        await database.SupplierEvaluations.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken) is { } evaluation
+    public async Task<SupplierEvaluationDto?> EvaluationAsync(Guid id, CancellationToken cancellationToken)
+    {
+        using var activity = ActivitySources.Purchasing.StartActivity("Purchasing.Evaluations.Get", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "purchasing");
+        activity?.SetTag("erp.operation", "evaluations_get");
+        activity?.SetTag("erp.evaluation_id", id.ToString());
+
+        return await database.SupplierEvaluations.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken) is { } evaluation
             ? EvaluationDto(evaluation)
             : null;
+    }
 
     public async Task<SupplierEvaluationDto> EvaluateSupplierAsync(SupplierEvaluationRequest request, CancellationToken cancellationToken)
     {
+        using var activity = ActivitySources.Purchasing.StartActivity("Purchasing.Evaluations.Create", ActivityKind.Internal);
+        activity?.SetTag("erp.module", "purchasing");
+        activity?.SetTag("erp.operation", "evaluations_create");
+        activity?.SetTag("erp.supplier_id", request.SupplierId.ToString());
+
         ValidateEvaluation(request);
         await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+        var txDb = transaction.GetEnlistedContext<PurchasingDbContext>();
         var supplier = await SupplierAsync(request.SupplierId, cancellationToken);
         var evaluation = new SupplierEvaluation
         {
@@ -130,12 +196,20 @@ public sealed class SupplierSourcingService(
             Notes = string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim(),
             CreatedAtUtc = clock.UtcNow
         };
-        database.SupplierEvaluations.Add(evaluation);
-        await SaveAsync(cancellationToken);
+        txDb.SupplierEvaluations.Add(evaluation);
+        await SaveAsync(txDb, cancellationToken);
         var result = EvaluationDto(evaluation);
         audit.Append(new("purchasing.supplier_evaluation.created", nameof(SupplierEvaluation), evaluation.Id.ToString(),
             null, null, JsonSerializer.Serialize(result)));
         await audit.FlushAsync(cancellationToken);
+
+        activity?.SetTag("erp.evaluation_id", evaluation.Id.ToString());
+        activity?.SetTag("erp.overall_score", result.OverallScore.ToString(CultureInfo.InvariantCulture));
+
+        PurchasingLog.SupplierEvaluationCreated(logger, evaluation.Id, supplier.Id, request.QualityScore, request.DeliveryScore, request.ResponsivenessScore);
+        PurchasingMetrics.SupplierEvaluationsCreated.Add(1);
+        PurchasingMetrics.SupplierEvaluationOverallScore.Record((double)result.OverallScore);
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
@@ -152,9 +226,9 @@ public sealed class SupplierSourcingService(
         return supplier;
     }
 
-    private async Task SaveAsync(CancellationToken cancellationToken)
+    private static async Task SaveAsync(PurchasingDbContext txDb, CancellationToken cancellationToken)
     {
-        try { await database.SaveChangesAsync(cancellationToken); }
+        try { await txDb.SaveChangesAsync(cancellationToken); }
         catch (DbUpdateConcurrencyException) { throw new PurchasingConcurrencyException(); }
         catch (DbUpdateException exception) when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
         {
@@ -170,6 +244,7 @@ public sealed class SupplierSourcingService(
 
     private Guid TenantId() => tenant.TenantId?.Value ?? throw new InvalidOperationException("An active tenant is required.");
     private Guid CompanyId() => company.CompanyId?.Value ?? throw new InvalidOperationException("An active company is required.");
+    private static Guid? User() => null; // No HTTP context available in this service
     private static string Stamp() => Guid.NewGuid().ToString("N");
     private SupplierContractDto ContractDto(SupplierContract contract) => new(
         contract.Id, contract.SupplierId, contract.SupplierName, contract.ContractNumber, contract.Title, contract.StartsOn,
