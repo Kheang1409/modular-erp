@@ -18,9 +18,19 @@ public sealed class InventoryModule : IErpModule
     public Assembly ComponentAssembly => typeof(InventoryModule).Assembly;
     public void ConfigureServices(IServiceCollection s, IConfiguration c)
     {
-        s.AddDbContext<InventoryDbContext>((provider, options) => options.UseNpgsql(
-            provider.GetRequiredService<IRelationalDatabaseSession>().Connection,
-            postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "inventory")));
+        var connectionString = c.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+        s.AddDbContextPool<InventoryDbContext>((provider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "inventory"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        s.AddPooledDbContextFactory<InventoryDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "inventory"));
+            options.EnableSensitiveDataLogging(false);
+        });
         s.AddScoped<InventoryService>(); s.AddScoped<IInventoryService>(provider => provider.GetRequiredService<InventoryService>()); s.AddScoped<IProductionStockWriter>(provider => provider.GetRequiredService<InventoryService>()); s.AddScoped<IStockAvailability, StockAvailability>();
         s.AddScoped<IInventoryReportingData, InventoryReportingData>(); s.AddScoped<IModuleDatabaseInitializer, InventoryDatabaseInitializer>();
         s.AddScoped<InventoryFulfillmentStatusConsumer>();

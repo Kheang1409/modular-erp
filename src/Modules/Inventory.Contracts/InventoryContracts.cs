@@ -1,5 +1,11 @@
 namespace Erp.Modules.Inventory.Contracts;
 
+public enum LocationType { Internal, Supplier, Customer, InventoryLoss, InventoryGain }
+
+public sealed record LocationDto(Guid Id, Guid? WarehouseId, string Code, string Name, LocationType Type, bool IsActive, string ConcurrencyStamp);
+
+public sealed record LocationRequest(Guid? WarehouseId, string? Code, string? Name, LocationType Type, bool IsActive = true, string? ConcurrencyStamp = null);
+
 public sealed record ProductionMaterialIssue(Guid ProductId, decimal Quantity);
 
 /// <summary>Posts component issues and finished output for a manufacturing work order.</summary>

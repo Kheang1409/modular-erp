@@ -1,26 +1,35 @@
 @page "/inventory/balances"
 @attribute [Authorize(Policy = InventoryPermissions.Read)]
+@using System.Net.Http.Json
+@using Erp.Modules.Inventory.Contracts
 @inject HttpClient Http
+@inject NavigationManager Navigation
 
 <PageTitle>Inventory balances</PageTitle>
-<article class="card contacts-card entity-page module-workspace">
+<article class="card contacts-card module-workspace">
     <p class="eyebrow">Inventory</p><h1>Stock balances</h1>
     <p>Balances are derived from completed movements. Warehouse totals repeat for each product and warehouse so location quantities can be reconciled directly.</p>
     <nav class="register-tabs" aria-label="Inventory areas"><a href="/inventory/moves">Movements</a><a class="is-current" aria-current="page" href="/inventory/balances">Balances</a><a href="/inventory/reservations">Reservations</a><a href="/inventory/warehouses">Warehouses</a></nav>
-    <EditForm Model="_filter" OnValidSubmit="Apply" FormName="inventory-balance-filter">
-        <div class="form-grid">
-            <label>SKU, warehouse, or location <InputText @bind-Value="_filter.Search" /></label>
-            <label>Warehouse <InputSelect @bind-Value="_filter.WarehouseId"><option value="">All warehouses</option>@foreach (var value in _warehouses) { <option value="@value.Id">@value.Code â€” @value.Name</option> }</InputSelect></label>
-            <label>Location <InputSelect @bind-Value="_filter.LocationId"><option value="">All internal locations</option>@foreach (var value in InternalLocations) { <option value="@value.Id">@value.Code â€” @value.Name</option> }</InputSelect></label>
-            <label>Sort <InputSelect @bind-Value="_filter.Sort"><option value="sku">SKU</option><option value="warehouse">Warehouse</option><option value="location">Location</option><option value="available">Available quantity</option></InputSelect></label>
-            <label><InputCheckbox @bind-Value="_filter.IncludeZero" /> Include zero balances</label>
-            <label><InputCheckbox @bind-Value="_filter.Descending" /> Descending</label>
-        </div>
-        <button type="submit">Apply filters</button> <button type="button" @onclick="Reset">Reset</button>
+
+    @if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+
+    <EditForm Model="this" OnSubmit="SearchAsync" FormName="inventory-balance-filter" class="filter-bar">
+        <label class="filter-search"><span>Search</span><InputText @bind-Value="Search" placeholder="SKU, warehouse, or location" /></label>
+        <label><span>Warehouse</span><InputSelect @bind-Value="_warehouseId"><option value="">All warehouses</option>@foreach (var value in _warehouses) { <option value="@value.Id">@value.Code — @value.Name</option> }</InputSelect></label>
+        <label><span>Location</span><InputSelect @bind-Value="_locationId"><option value="">All internal locations</option>@foreach (var value in InternalLocations) { <option value="@value.Id">@value.Code — @value.Name</option> }</InputSelect></label>
+        <label><span>Sort</span><InputSelect @bind-Value="Sort"><option value="sku">SKU</option><option value="warehouse">Warehouse</option><option value="location">Location</option><option value="available">Available quantity</option></InputSelect></label>
+        <label><InputCheckbox @bind-Value="IncludeZero" /> Include zero balances</label>
+        <label><InputCheckbox @bind-Value="Descending" /> Descending</label>
+        <button type="submit">Apply filters</button>
+        <button type="button" @onclick="Reset">Reset</button>
     </EditForm>
-    @if (_loading) { <p role="status">Loading balancesâ€¦</p> }
-    else if (_error is not null) { <p role="alert" class="validation-message">@_error</p> }
-    else if (_page is null || _page.Items.Count == 0) { <p>No stock balances match the current filters.</p> }
+
+    @if (_loading) { <div class="loading-state" role="status">Loading balances…</div> }
+    else if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+    else if (_page is null || _page.Items.Count == 0)
+    {
+        <p>No stock balances match the current filters.</p>
+    }
     else
     {
         <div class="table-scroll" tabindex="0" role="region" aria-label="Stock balances">
@@ -30,20 +39,113 @@
                 <tbody>@foreach (var row in _page.Items) { <tr><td>@row.ProductSku</td><td>@row.WarehouseCode</td><td>@row.LocationCode</td><td>@row.OnHand @row.UnitCode</td><td>@row.Reserved @row.UnitCode</td><td>@row.Available @row.UnitCode</td><td>@row.WarehouseAvailable @row.UnitCode</td></tr> }</tbody>
             </table>
         </div>
-        <p>Page @_page.Page Â· @_page.Total balance row(s)</p>
-        <button type="button" disabled="@(_page.Page <= 1)" @onclick="Previous">Previous</button>
-        <button type="button" disabled="@(_page.Page * _page.PageSize >= _page.Total)" @onclick="Next">Next</button>
+        <p>Page @_page.Page · @_page.Total balance row(s)</p>
+        <nav aria-label="Balance pages" class="pager">
+            <a class="button button-secondary button-small @(EffectivePage <= 1 ? "is-disabled" : null)" aria-disabled="@(EffectivePage <= 1)" href="@(EffectivePage > 1 ? PageUrl(EffectivePage - 1) : null)">Previous</a>
+            <span>Page @EffectivePage of @TotalPages</span>
+            <a class="button button-secondary button-small @(EffectivePage >= TotalPages ? "is-disabled" : null)" aria-disabled="@(EffectivePage >= TotalPages)" href="@(EffectivePage < TotalPages ? PageUrl(EffectivePage + 1) : null)">Next</a>
+        </nav>
     }
 </article>
 
 @code {
-    private readonly List<WarehouseDto> _warehouses = []; private readonly List<LocationDto> _locations = [];
-    private BalanceFilter _filter = new(); private StockBalancePage? _page; private bool _loading = true; private string? _error;
-    private IEnumerable<LocationDto> InternalLocations => _locations.Where(x => x.Type == LocationType.Internal && (_filter.WarehouseId is null || x.WarehouseId == _filter.WarehouseId));
-    protected override async Task OnInitializedAsync() { _warehouses.AddRange(await Http.GetFromJsonAsync<List<WarehouseDto>>("api/v1/inventory/warehouses") ?? []); _locations.AddRange(await Http.GetFromJsonAsync<List<LocationDto>>("api/v1/inventory/locations") ?? []); await Load(); }
-    private async Task Load() { _loading = true; _error = null; try { _page = await Http.GetFromJsonAsync<StockBalancePage>(Url()); } catch (HttpRequestException ex) { _error = ex.Message; } _loading = false; }
-    private string Url() { var values = new List<string> { $"page={_filter.Page}", "pageSize=25", $"sort={_filter.Sort}", $"descending={_filter.Descending}", $"includeZero={_filter.IncludeZero}" }; Add(values, "search", _filter.Search); Add(values, "warehouseId", _filter.WarehouseId); Add(values, "locationId", _filter.LocationId); return "api/v1/inventory/balances?" + string.Join("&", values); }
-    private static void Add(List<string> values, string name, object? value) { if (value is not null && !string.IsNullOrWhiteSpace(value.ToString())) values.Add($"{name}={Uri.EscapeDataString(value.ToString()!)}"); }
-    private Task Apply() { _filter.Page = 1; return Load(); } private async Task Reset() { _filter = new(); await Load(); } private async Task Previous() { _filter.Page--; await Load(); } private async Task Next() { _filter.Page++; await Load(); }
-    private sealed class BalanceFilter { public string? Search { get; set; } public Guid? WarehouseId { get; set; } public Guid? LocationId { get; set; } public bool IncludeZero { get; set; } public string Sort { get; set; } = "sku"; public bool Descending { get; set; } public int Page { get; set; } = 1; }
+    private readonly List<WarehouseDto> _warehouses = [];
+    private readonly List<LocationDto> _locations = [];
+
+    [SupplyParameterFromQuery] public string? Search { get; set; }
+    [SupplyParameterFromQuery(Name = "warehouseId")] public string? WarehouseIdQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "locationId")] public string? LocationIdQuery { get; set; }
+    [SupplyParameterFromQuery] public bool IncludeZero { get; set; }
+    [SupplyParameterFromQuery] public string? Sort { get; set; } = "sku";
+    [SupplyParameterFromQuery] public bool Descending { get; set; } = false;
+    [SupplyParameterFromQuery] public int Page { get; set; } = 1;
+
+    private StockBalancePage? _page;
+    private bool _loading = true;
+    private string? _error;
+    private Guid? _warehouseId;
+    private Guid? _locationId;
+
+    private IEnumerable<LocationDto> InternalLocations => _locations.Where(x => x.Type == LocationType.Internal && (_warehouseId is null || x.WarehouseId == _warehouseId));
+
+    private static readonly string[] AllowedSorts = ["sku", "warehouse", "location", "available"];
+
+    private int EffectivePage => Math.Max(1, Page);
+    private string EffectiveSort => AllowedSorts.Contains(Sort, StringComparer.OrdinalIgnoreCase) ? Sort! : "sku";
+    private int TotalPages => Math.Max(1, (int)Math.Ceiling((_page?.Total ?? 0) / (double)(_page?.PageSize ?? 25)));
+
+    protected override async Task OnParametersSetAsync()
+    {
+        Search = string.IsNullOrWhiteSpace(Search) ? null : Search.Trim();
+        _warehouseId = Guid.TryParse(WarehouseIdQuery?.Trim(), out var id) ? id : null;
+        _locationId = Guid.TryParse(LocationIdQuery?.Trim(), out var id2) ? id2 : null;
+        Sort = EffectiveSort;
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        _loading = true; _error = null;
+        try
+        {
+            // Load reference data
+            _warehouses.Clear(); _warehouses.AddRange(await Http.GetFromJsonAsync<List<WarehouseDto>>("api/v1/inventory/warehouses") ?? []);
+            _locations.Clear(); _locations.AddRange(await Http.GetFromJsonAsync<List<LocationDto>>("api/v1/inventory/locations") ?? []);
+
+            var query = new StockBalanceQuery
+            {
+                Search = Search,
+                WarehouseId = _warehouseId,
+                LocationId = _locationId,
+                IncludeZero = IncludeZero,
+                Sort = EffectiveSort,
+                Descending = Descending,
+                Page = EffectivePage,
+                PageSize = 25
+            };
+            _page = await Http.GetFromJsonAsync<StockBalancePage>($"api/v1/inventory/balances?{ToQueryString(query)}");
+        }
+        catch (HttpRequestException ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private string ToQueryString(StockBalanceQuery query)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(query.Search)) parts.Add($"search={Uri.EscapeDataString(query.Search)}");
+        if (query.WarehouseId.HasValue) parts.Add($"warehouseId={query.WarehouseId.Value}");
+        if (query.LocationId.HasValue) parts.Add($"locationId={query.LocationId.Value}");
+        parts.Add($"includeZero={query.IncludeZero.ToString().ToLowerInvariant()}");
+        parts.Add($"sort={query.Sort}");
+        parts.Add($"descending={query.Descending.ToString().ToLowerInvariant()}");
+        parts.Add($"page={query.Page}");
+        parts.Add($"pageSize={query.PageSize}");
+        return string.Join("&", parts);
+    }
+
+    private async Task SearchAsync()
+    {
+        var url = $"/inventory/balances?page=1&search={Uri.EscapeDataString(Search ?? string.Empty)}&warehouseId={_warehouseId}&locationId={_locationId}&includeZero={IncludeZero}&sort={EffectiveSort}&descending={Descending.ToString().ToLowerInvariant()}";
+        Navigation.NavigateTo(url);
+        await Task.CompletedTask;
+    }
+
+    private async Task Reset()
+    {
+        Search = null;
+        _warehouseId = null;
+        _locationId = null;
+        IncludeZero = false;
+        Sort = "sku";
+        Descending = false;
+        await SearchAsync();
+    }
+
+    private string PageUrl(int page) => $"/inventory/balances?page={page}&search={Uri.EscapeDataString(Search ?? string.Empty)}&warehouseId={_warehouseId}&locationId={_locationId}&includeZero={IncludeZero}&sort={EffectiveSort}&descending={Descending.ToString().ToLowerInvariant()}";
 }

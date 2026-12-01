@@ -1,5 +1,6 @@
 @page "/inventory/warehouses"
 @attribute [Authorize(Policy = InventoryPermissions.Read)]
+@using Erp.Modules.Inventory.Contracts
 @inject HttpClient Http
 
 <PageTitle>Warehouses and locations</PageTitle>

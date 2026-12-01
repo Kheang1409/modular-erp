@@ -1,5 +1,6 @@
 @page "/inventory/moves/batch/new"
 @attribute [Authorize(Policy = InventoryPermissions.Manage)]
+@using Erp.Modules.Inventory.Contracts
 @inject HttpClient Http
 
 <PageTitle>New movement batch</PageTitle>

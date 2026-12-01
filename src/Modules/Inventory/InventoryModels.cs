@@ -1,7 +1,7 @@
 using Erp.Abstractions.Events;
+using Erp.Modules.Inventory.Contracts;
 namespace Erp.Modules.Inventory;
 
-public enum LocationType { Internal, Supplier, Customer, InventoryLoss, InventoryGain }
 public enum StockMoveType { Receipt, Delivery, Transfer, Adjustment }
 public enum StockMoveState { Draft, Completed, Cancelled }
 public enum ReservationState { Active, Released, Consumed }
@@ -11,8 +11,6 @@ public sealed class StockMove { public Guid Id { get; set; } public Guid TenantI
 public sealed class StockReservation { public Guid Id { get; set; } public Guid TenantId { get; set; } public Guid CompanyId { get; set; } public Guid ProductId { get; set; } public Guid LocationId { get; set; } public decimal Quantity { get; set; } public decimal ConsumedQuantity { get; set; } public ReservationState State { get; set; } public required string IdempotencyKey { get; set; } public string? ReleaseKey { get; set; } public string? ReferenceDocumentType { get; set; } public Guid? ReferenceDocumentId { get; set; } public DateTimeOffset CreatedAtUtc { get; set; } public DateTimeOffset? ReleasedAtUtc { get; set; } public DateTimeOffset? ConsumedAtUtc { get; set; } public required string ConcurrencyStamp { get; set; } }
 public sealed record WarehouseRequest(string? Code, string? Name, bool IsActive = true, string? ConcurrencyStamp = null);
 public sealed record WarehouseDto(Guid Id, string Code, string Name, bool IsActive, string ConcurrencyStamp);
-public sealed record LocationRequest(Guid? WarehouseId, string? Code, string? Name, LocationType Type, bool IsActive = true, string? ConcurrencyStamp = null);
-public sealed record LocationDto(Guid Id, Guid? WarehouseId, string Code, string Name, LocationType Type, bool IsActive, string ConcurrencyStamp);
 public sealed record StockMoveRequest(StockMoveType Type, Guid ProductId, decimal Quantity, Guid? SourceLocationId, Guid? DestinationLocationId, DateOnly BusinessDate, string? ReferenceDocumentType = null, Guid? ReferenceDocumentId = null, string? Notes = null, Guid? ReversesMoveId = null);
 public sealed record StockMoveBatchLineRequest(Guid ProductId, decimal Quantity);
 public sealed record StockMoveBatchRequest(StockMoveType Type, Guid? SourceLocationId, Guid? DestinationLocationId, DateOnly BusinessDate, IReadOnlyList<StockMoveBatchLineRequest>? Lines, string? ReferenceDocumentType = null, Guid? ReferenceDocumentId = null, string? Notes = null);

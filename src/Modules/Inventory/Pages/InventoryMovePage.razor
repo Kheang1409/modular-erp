@@ -1,5 +1,6 @@
 @page "/inventory/moves/{Id:guid}"
 @attribute [Authorize(Policy = InventoryPermissions.Read)]
+@using Erp.Modules.Inventory.Contracts
 @inject HttpClient Http
 @inject NavigationManager Nav
 

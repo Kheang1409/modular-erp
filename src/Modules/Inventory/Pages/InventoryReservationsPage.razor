@@ -1,5 +1,6 @@
 @page "/inventory/reservations"
 @attribute [Authorize(Policy = InventoryPermissions.Read)]
+@using Erp.Modules.Inventory.Contracts
 @inject HttpClient Http
 
 <PageTitle>Stock reservations</PageTitle>

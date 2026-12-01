@@ -1,52 +1,187 @@
 @page "/inventory/moves"
 @attribute [Authorize(Policy = InventoryPermissions.Read)]
+@using System.Net.Http.Json
+@using Erp.Modules.Inventory.Contracts
 @inject HttpClient Http
+@inject NavigationManager Navigation
 
 <PageTitle>Inventory movements</PageTitle>
-<article class="card contacts-card entity-page module-workspace">
+<article class="card contacts-card module-workspace">
     <p class="eyebrow">Inventory</p><h1>Inventory movements</h1>
     <p>Completed movements are immutable. Corrections create compensating movements.</p>
-    <nav class="register-tabs" aria-label="Inventory areas"><a class="is-current" aria-current="page" href="/inventory/moves">Movements</a><a href="/inventory/balances">Balances</a><a href="/inventory/reservations">Reservations</a><a href="/inventory/warehouses">Warehouses</a></nav><p><a class="button" href="/inventory/moves/new">New movement</a> <a class="button button-secondary" href="/inventory/moves/batch/new">New batch</a> <a class="button button-secondary" href="/inventory/balances">Balances</a> <a class="button button-secondary" href="/inventory/reservations">Reservations</a> <a class="button button-secondary" href="/inventory/warehouses">Warehouses</a></p>
-    <EditForm Model="_filter" OnValidSubmit="Apply" FormName="inventory-movement-filter">
-        <div class="form-grid">
-            <label>Number, SKU, or notes <InputText @bind-Value="_filter.Search" /></label>
-            <label>Type <InputSelect @bind-Value="_filter.Type"><option value="">All types</option>@foreach (var value in Enum.GetValues<StockMoveType>()) { <option value="@value">@value</option> }</InputSelect></label>
-            <label>State <InputSelect @bind-Value="_filter.State"><option value="">All states</option>@foreach (var value in Enum.GetValues<StockMoveState>()) { <option value="@value">@value</option> }</InputSelect></label>
-            <label>Warehouse <InputSelect @bind-Value="_filter.WarehouseId"><option value="">All warehouses</option>@foreach (var value in _warehouses) { <option value="@value.Id">@value.Code â€” @value.Name</option> }</InputSelect></label>
-            <label>Location <InputSelect @bind-Value="_filter.LocationId"><option value="">All locations</option>@foreach (var value in _locations) { <option value="@value.Id">@value.Code â€” @value.Name</option> }</InputSelect></label>
-            <label>From date <InputDate @bind-Value="_filter.FromDate" /></label><label>To date <InputDate @bind-Value="_filter.ToDate" /></label>
-            <label>Source document <InputSelect @bind-Value="_filter.ReferenceDocumentType"><option value="">All documents</option><option value="PurchaseOrder">Purchase order</option><option value="SalesOrder">Sales order</option><option value="StockMove">Correction</option></InputSelect></label>
-            <label>Sort <InputSelect @bind-Value="_filter.Sort"><option value="created">Created</option><option value="date">Business date</option><option value="number">Number</option><option value="sku">SKU</option></InputSelect></label>
-            <label><InputCheckbox @bind-Value="_filter.Descending" /> Descending</label>
-        </div>
-        <button type="submit">Apply filters</button> <button type="button" @onclick="Reset">Reset</button>
+    <nav class="register-tabs" aria-label="Inventory areas"><a class="is-current" aria-current="page" href="/inventory/moves">Movements</a><a href="/inventory/balances">Balances</a><a href="/inventory/reservations">Reservations</a><a href="/inventory/warehouses">Warehouses</a></nav>
+
+    @if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+
+    <EditForm Model="this" OnSubmit="SearchAsync" FormName="inventory-movement-filter" class="filter-bar">
+        <label class="filter-search"><span>Search</span><InputText @bind-Value="Search" placeholder="Number, SKU, or notes" /></label>
+        <label><span>Type</span><InputSelect @bind-Value="_type"><option value="">All types</option>@foreach (var value in Enum.GetValues<StockMoveType>()) { <option value="@value">@value</option> }</InputSelect></label>
+        <label><span>State</span><InputSelect @bind-Value="_state"><option value="">All states</option>@foreach (var value in Enum.GetValues<StockMoveState>()) { <option value="@value">@value</option> }</InputSelect></label>
+        <label><span>Warehouse</span><InputSelect @bind-Value="_warehouseId"><option value="">All warehouses</option>@foreach (var value in _warehouses) { <option value="@value.Id">@value.Code — @value.Name</option> }</InputSelect></label>
+        <label><span>Location</span><InputSelect @bind-Value="_locationId"><option value="">All locations</option>@foreach (var value in _locations) { <option value="@value.Id">@value.Code — @value.Name</option> }</InputSelect></label>
+        <label><span>From date</span><InputDate @bind-Value="_fromDate" /></label>
+        <label><span>To date</span><InputDate @bind-Value="_toDate" /></label>
+        <label><span>Source document</span><InputSelect @bind-Value="_referenceDocumentType"><option value="">All documents</option><option value="PurchaseOrder">Purchase order</option><option value="SalesOrder">Sales order</option><option value="StockMove">Correction</option></InputSelect></label>
+        <label><span>Sort</span><InputSelect @bind-Value="Sort"><option value="created">Created</option><option value="date">Business date</option><option value="number">Number</option><option value="sku">SKU</option></InputSelect></label>
+        <label><InputCheckbox @bind-Value="Descending" /> Descending</label>
+        <button type="submit">Apply filters</button>
+        <button type="button" @onclick="Reset">Reset</button>
     </EditForm>
-    @if (_loading) { <p role="status">Loading movementsâ€¦</p> }
-    else if (_error is not null) { <p role="alert" class="validation-message">@_error</p> }
-    else if (_page is null || _page.Items.Count == 0) { <p>No movements match the current filters.</p> }
+
+    @if (_loading) { <div class="loading-state" role="status">Loading movements…</div> }
+    else if (_error is not null) { <div class="notice notice-error" role="alert">@_error</div> }
+    else if (_page is null || _page.Items.Count == 0)
+    {
+        <p>No movements match the current filters.</p>
+    }
     else
     {
         <div class="table-scroll" tabindex="0" role="region" aria-label="Inventory movements">
             <table>
                 <caption>Inventory movements</caption>
                 <thead><tr><th scope="col">Number</th><th scope="col">Date</th><th scope="col">Type</th><th scope="col">SKU</th><th scope="col">Quantity</th><th scope="col">Locations</th><th scope="col">Source</th><th scope="col">State</th></tr></thead>
-                <tbody>@foreach (var move in _page.Items) { <tr><td><a href="/inventory/moves/@move.Id">@move.Number</a></td><td>@move.BusinessDate</td><td>@move.Type</td><td>@move.ProductSku</td><td>@move.Quantity @move.UnitCode</td><td>@LocationName(move.SourceLocationId) â†’ @LocationName(move.DestinationLocationId)</td><td>@(move.ReferenceDocumentType ?? "â€”")</td><td>@move.State</td></tr> }</tbody>
+                <tbody>@foreach (var move in _page.Items) { <tr><td><a href="/inventory/moves/@move.Id">@move.Number</a></td><td>@move.BusinessDate</td><td>@move.Type</td><td>@move.ProductSku</td><td>@move.Quantity @move.UnitCode</td><td>@LocationName(move.SourceLocationId) → @LocationName(move.DestinationLocationId)</td><td>@(move.ReferenceDocumentType ?? "—")</td><td><span class="status-badge @GetStatusClass(move.State)">@move.State</span></td></tr> }</tbody>
             </table>
         </div>
-        <p>Page @_page.Page Â· @_page.Total movement(s)</p>
-        <button type="button" disabled="@(_page.Page <= 1)" @onclick="Previous">Previous</button>
-        <button type="button" disabled="@(_page.Page * _page.PageSize >= _page.Total)" @onclick="Next">Next</button>
+        <nav aria-label="Movement pages" class="pager">
+            <a class="button button-secondary button-small @(EffectivePage <= 1 ? "is-disabled" : null)" aria-disabled="@(EffectivePage <= 1)" href="@(EffectivePage > 1 ? PageUrl(EffectivePage - 1) : null)">Previous</a>
+            <span>Page @EffectivePage of @TotalPages</span>
+            <a class="button button-secondary button-small @(EffectivePage >= TotalPages ? "is-disabled" : null)" aria-disabled="@(EffectivePage >= TotalPages)" href="@(EffectivePage < TotalPages ? PageUrl(EffectivePage + 1) : null)">Next</a>
+        </nav>
     }
 </article>
 
 @code {
-    private readonly List<WarehouseDto> _warehouses = []; private readonly List<LocationDto> _locations = [];
-    private MoveFilter _filter = new(); private StockMovePage? _page; private bool _loading = true; private string? _error;
-    protected override async Task OnInitializedAsync() { _warehouses.AddRange(await Http.GetFromJsonAsync<List<WarehouseDto>>("api/v1/inventory/warehouses") ?? []); _locations.AddRange(await Http.GetFromJsonAsync<List<LocationDto>>("api/v1/inventory/locations") ?? []); await Load(); }
-    private async Task Load() { _loading = true; _error = null; try { _page = await Http.GetFromJsonAsync<StockMovePage>(Url()); } catch (HttpRequestException ex) { _error = ex.Message; } _loading = false; }
-    private string Url() { var values = new List<string> { $"page={_filter.Page}", "pageSize=25", $"sort={_filter.Sort}", $"descending={_filter.Descending}" }; Add(values, "search", _filter.Search); Add(values, "type", _filter.Type); Add(values, "state", _filter.State); Add(values, "warehouseId", _filter.WarehouseId); Add(values, "locationId", _filter.LocationId); Add(values, "fromDate", _filter.FromDate); Add(values, "toDate", _filter.ToDate); Add(values, "referenceDocumentType", _filter.ReferenceDocumentType); return "api/v1/inventory/moves?" + string.Join("&", values); }
-    private static void Add(List<string> values, string name, object? value) { if (value is not null && !string.IsNullOrWhiteSpace(value.ToString())) values.Add($"{name}={Uri.EscapeDataString(value.ToString()!)}"); }
-    private Task Apply() { _filter.Page = 1; return Load(); } private async Task Reset() { _filter = new(); await Load(); } private async Task Previous() { _filter.Page--; await Load(); } private async Task Next() { _filter.Page++; await Load(); }
+    private readonly List<WarehouseDto> _warehouses = [];
+    private readonly List<LocationDto> _locations = [];
+
+    [SupplyParameterFromQuery] public string? Search { get; set; }
+    [SupplyParameterFromQuery(Name = "type")] public string? TypeQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "state")] public string? StateQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "warehouseId")] public string? WarehouseIdQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "locationId")] public string? LocationIdQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "fromDate")] public DateOnly? FromDateQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "toDate")] public DateOnly? ToDateQuery { get; set; }
+    [SupplyParameterFromQuery(Name = "referenceDocumentType")] public string? ReferenceDocumentTypeQuery { get; set; }
+    [SupplyParameterFromQuery] public string? Sort { get; set; } = "created";
+    [SupplyParameterFromQuery] public bool Descending { get; set; } = true;
+    [SupplyParameterFromQuery] public int Page { get; set; } = 1;
+
+    private StockMovePage? _page;
+    private bool _loading = true;
+    private string? _error;
+    private StockMoveType? _type;
+    private StockMoveState? _state;
+    private Guid? _warehouseId;
+    private Guid? _locationId;
+    private DateOnly? _fromDate;
+    private DateOnly? _toDate;
+    private string? _referenceDocumentType;
+
+    private static readonly string[] AllowedSorts = ["created", "date", "number", "sku"];
+
+    private int EffectivePage => Math.Max(1, Page);
+    private string EffectiveSort => AllowedSorts.Contains(Sort, StringComparer.OrdinalIgnoreCase) ? Sort! : "created";
+    private int TotalPages => Math.Max(1, (int)Math.Ceiling((_page?.Total ?? 0) / (double)(_page?.PageSize ?? 25)));
+
+    protected override async Task OnParametersSetAsync()
+    {
+        Search = string.IsNullOrWhiteSpace(Search) ? null : Search.Trim();
+        _type = Enum.TryParse<StockMoveType>(TypeQuery?.Trim(), true, out var t) ? t : null;
+        _state = Enum.TryParse<StockMoveState>(StateQuery?.Trim(), true, out var s) ? s : null;
+        _warehouseId = Guid.TryParse(WarehouseIdQuery?.Trim(), out var id) ? id : null;
+        _locationId = Guid.TryParse(LocationIdQuery?.Trim(), out var id2) ? id2 : null;
+        _fromDate = FromDateQuery == default ? null : FromDateQuery;
+        _toDate = ToDateQuery == default ? null : ToDateQuery;
+        _referenceDocumentType = string.IsNullOrWhiteSpace(ReferenceDocumentTypeQuery) ? null : ReferenceDocumentTypeQuery;
+        Sort = EffectiveSort;
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        _loading = true; _error = null;
+        try
+        {
+            // Load reference data
+            _warehouses.Clear(); _warehouses.AddRange(await Http.GetFromJsonAsync<List<WarehouseDto>>("api/v1/inventory/warehouses") ?? []);
+            _locations.Clear(); _locations.AddRange(await Http.GetFromJsonAsync<List<LocationDto>>("api/v1/inventory/locations") ?? []);
+
+            var query = new StockMoveQuery
+            {
+                Search = Search,
+                Type = _type,
+                State = _state,
+                WarehouseId = _warehouseId,
+                LocationId = _locationId,
+                FromDate = _fromDate,
+                ToDate = _toDate,
+                ReferenceDocumentType = _referenceDocumentType,
+                Sort = EffectiveSort,
+                Descending = Descending,
+                Page = EffectivePage,
+                PageSize = 25
+            };
+            _page = await Http.GetFromJsonAsync<StockMovePage>($"api/v1/inventory/moves?{ToQueryString(query)}");
+        }
+        catch (HttpRequestException ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private string ToQueryString(StockMoveQuery query)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(query.Search)) parts.Add($"search={Uri.EscapeDataString(query.Search)}");
+        if (query.Type.HasValue) parts.Add($"type={query.Type.Value}");
+        if (query.State.HasValue) parts.Add($"state={query.State.Value}");
+        if (query.WarehouseId.HasValue) parts.Add($"warehouseId={query.WarehouseId.Value}");
+        if (query.LocationId.HasValue) parts.Add($"locationId={query.LocationId.Value}");
+        if (query.FromDate.HasValue) parts.Add($"fromDate={query.FromDate.Value:yyyy-MM-dd}");
+        if (query.ToDate.HasValue) parts.Add($"toDate={query.ToDate.Value:yyyy-MM-dd}");
+        if (!string.IsNullOrWhiteSpace(query.ReferenceDocumentType)) parts.Add($"referenceDocumentType={Uri.EscapeDataString(query.ReferenceDocumentType)}");
+        parts.Add($"sort={query.Sort}");
+        parts.Add($"descending={query.Descending.ToString().ToLowerInvariant()}");
+        parts.Add($"page={query.Page}");
+        parts.Add($"pageSize={query.PageSize}");
+        return string.Join("&", parts);
+    }
+
+    private async Task SearchAsync()
+    {
+        var url = $"/inventory/moves?page=1&search={Uri.EscapeDataString(Search ?? string.Empty)}&type={_type}&state={_state}&warehouseId={_warehouseId}&locationId={_locationId}&fromDate={_fromDate:yyyy-MM-dd}&toDate={_toDate:yyyy-MM-dd}&referenceDocumentType={_referenceDocumentType}&sort={EffectiveSort}&descending={Descending.ToString().ToLowerInvariant()}";
+        Navigation.NavigateTo(url);
+        await Task.CompletedTask;
+    }
+
+    private async Task Reset()
+    {
+        Search = null;
+        _type = null;
+        _state = null;
+        _warehouseId = null;
+        _locationId = null;
+        _fromDate = null;
+        _toDate = null;
+        _referenceDocumentType = null;
+        Sort = "created";
+        Descending = true;
+        await SearchAsync();
+    }
+
     private string LocationName(Guid? id) => id is Guid value && _locations.FirstOrDefault(x => x.Id == value) is { } location ? location.Code : "External";
-    private sealed class MoveFilter { public string? Search { get; set; } public StockMoveType? Type { get; set; } public StockMoveState? State { get; set; } public Guid? WarehouseId { get; set; } public Guid? LocationId { get; set; } public DateOnly? FromDate { get; set; } public DateOnly? ToDate { get; set; } public string? ReferenceDocumentType { get; set; } public string Sort { get; set; } = "created"; public bool Descending { get; set; } = true; public int Page { get; set; } = 1; }
+
+    private static string GetStatusClass(StockMoveState state) => state switch
+    {
+        StockMoveState.Completed => "is-success",
+        StockMoveState.Cancelled => "is-error",
+        _ => "is-neutral"
+    };
+
+    private string PageUrl(int page) => $"/inventory/moves?page={page}&search={Uri.EscapeDataString(Search ?? string.Empty)}&type={_type}&state={_state}&warehouseId={_warehouseId}&locationId={_locationId}&fromDate={_fromDate:yyyy-MM-dd}&toDate={_toDate:yyyy-MM-dd}&referenceDocumentType={_referenceDocumentType}&sort={EffectiveSort}&descending={Descending.ToString().ToLowerInvariant()}";
 }

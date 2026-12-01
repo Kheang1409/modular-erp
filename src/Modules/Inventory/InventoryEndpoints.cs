@@ -1,10 +1,11 @@
 using Erp.Abstractions.Modules;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Builder;
 using Erp.Modules.Purchasing.Contracts;
 using Erp.Modules.Sales.Contracts;
-using Microsoft.AspNetCore.Mvc;
+using Erp.Modules.Inventory.Contracts;
 namespace Erp.Modules.Inventory;
 
 internal static class InventoryEndpoints
