@@ -1,0 +1,34 @@
+@page "/manufacturing/bills/new"
+@attribute [Authorize(Policy = ManufacturingPermissions.BillOfMaterialManage)]
+@inject IManufacturingService Manufacturing
+@inject NavigationManager Navigation
+
+<PageTitle>New bill of materials</PageTitle>
+<article class="card contacts-card entity-page module-workspace">
+    <h1>New bill of materials</h1>
+    <BillOfMaterialEditor Model="Form" OnSubmit="Save" Busy="_busy" Error="@_error" FormName="new-bill-of-material" />
+</article>
+
+@code {
+    private BillOfMaterialForm Form { get; } = new();
+    private bool _busy;
+    private string? _error;
+
+    private async Task Save()
+    {
+        _busy = true;
+        try
+        {
+            var item = await Manufacturing.CreateBillOfMaterialAsync(Form.ToRequest(), CancellationToken.None);
+            Navigation.NavigateTo($"/manufacturing/bills/{item.Id}");
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+}

@@ -1,0 +1,81 @@
+@using System.ComponentModel.DataAnnotations
+@using Erp.Modules.Products.Contracts
+@inject HttpClient Http
+
+<EditForm Model="Model" OnValidSubmit="Submit" FormName="@FormName">
+    <DataAnnotationsValidator />
+    <ValidationSummary />
+    <div class="form-grid">
+        <label>Number <InputText @bind-Value="Model.Number" placeholder="Auto-generated if empty" /></label>
+        <label>Product
+            <InputSelect @bind-Value="Model.ProductId">
+                <option value="@Guid.Empty">Select product…</option>
+                @foreach (var p in _products)
+                {
+                    <option value="@p.Id">@p.Sku — @p.Name</option>
+                }
+            </InputSelect>
+        </label>
+        <label>Revision <InputText @bind-Value="Model.Revision" /></label>
+        <label>Output quantity <InputNumber @bind-Value="Model.OutputQuantity" step="0.0001" /></label>
+        <label class="wide">Notes <InputTextArea @bind-Value="Model.Notes" /></label>
+    </div>
+
+    <h2>Components</h2>
+    @for (var i = 0; i < Model.Lines.Count; i++)
+    {
+        var line = Model.Lines[i];
+        <fieldset>
+            <legend>Line @(i + 1)</legend>
+            <div class="form-grid">
+                <label>Component
+                    <InputSelect @bind-Value="line.ComponentProductId">
+                        <option value="@Guid.Empty">Select component…</option>
+                        @foreach (var p in _products)
+                        {
+                            <option value="@p.Id">@p.Sku — @p.Name (@p.SalesUnitCode)</option>
+                        }
+                    </InputSelect>
+                </label>
+                <label>Quantity <InputNumber @bind-Value="line.Quantity" step="0.0001" /></label>
+                <label>Unit <InputText @bind-Value="line.UnitCode" readonly="@true" /></label>
+                <label>Standard unit cost <InputNumber @bind-Value="line.StandardUnitCost" step="0.01" /></label>
+                <label class="wide">Notes <InputText @bind-Value="line.Notes" /></label>
+            </div>
+            @if (Model.Lines.Count > 1)
+            {
+                <button type="button" @onclick="() => Model.Lines.Remove(line)">Remove</button>
+            }
+        </fieldset>
+    }
+    <button type="button" @onclick="() => Model.Lines.Add(new())">Add component</button>
+
+    <div class="form-actions">
+        <button type="submit" disabled="@Busy">@(Busy ? "Saving…" : "Save bill of materials")</button>
+        @if (Error is not null)
+        {
+            <p role="alert">@Error</p>
+        }
+    </div>
+</EditForm>
+
+@code {
+    [Parameter, EditorRequired] public BillOfMaterialForm Model { get; set; } = new();
+    [Parameter] public EventCallback OnSubmit { get; set; }
+    [Parameter] public bool Busy { get; set; }
+    [Parameter] public string? Error { get; set; }
+    [Parameter] public string FormName { get; set; } = "bill-of-material";
+
+    private List<ProductOption> _products = [];
+
+    protected override async Task OnInitializedAsync()
+    {
+        var page = await Http.GetFromJsonAsync<ProductPage>("api/v1/products/?tracksInventory=true&pageSize=200");
+        _products = page?.Items.Where(x => x.TracksInventory && !x.IsArchived).ToList() ?? [];
+    }
+
+    private Task Submit() => OnSubmit.InvokeAsync();
+
+    private sealed record ProductPage(IReadOnlyList<ProductOption> Items);
+    private sealed record ProductOption(Guid Id, string Sku, string Name, string SalesUnitCode, bool TracksInventory, bool IsArchived);
+}

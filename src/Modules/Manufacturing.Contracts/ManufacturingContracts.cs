@@ -78,17 +78,39 @@ public sealed record QualityInspectionResponse(
     InspectionDecision Decision, DateTimeOffset InspectedAtUtc, string? Inspector, string? Notes,
     DateTimeOffset CreatedAtUtc, Guid? CreatedBy);
 
+public sealed record BillOfMaterialQuery(
+    string? Search = null,
+    BillOfMaterialState? State = null,
+    string Sort = "number",
+    bool Descending = false,
+    int Page = 1,
+    int PageSize = 25);
+
+public sealed record BillOfMaterialPage(int Page, int PageSize, int Total, IReadOnlyList<BillOfMaterialResponse> Items);
+
+public sealed record WorkOrderQuery(
+    string? Search = null,
+    WorkOrderState? State = null,
+    string Sort = "created",
+    bool Descending = true,
+    int Page = 1,
+    int PageSize = 25);
+
+public sealed record WorkOrderPage(int Page, int PageSize, int Total, IReadOnlyList<WorkOrderResponse> Items);
+
 /// <summary>Public service contract for manufacturing records.</summary>
 public interface IManufacturingService
 {
     Task<ProductionCapacityDto> GetProductionCapacityAsync(CancellationToken cancellationToken);
     Task<ProductionCapacityDto> SetProductionCapacityAsync(SetProductionCapacityRequest request, CancellationToken cancellationToken);
     Task<IReadOnlyList<BillOfMaterialResponse>> SearchBillOfMaterialsAsync(string? search, BillOfMaterialState? state, CancellationToken cancellationToken);
+    Task<BillOfMaterialPage> SearchBillOfMaterialsAsync(BillOfMaterialQuery query, CancellationToken cancellationToken);
     Task<BillOfMaterialResponse?> GetBillOfMaterialAsync(Guid id, CancellationToken cancellationToken);
     Task<BillOfMaterialResponse> CreateBillOfMaterialAsync(BillOfMaterialRequest request, CancellationToken cancellationToken);
     Task<BillOfMaterialResponse> UpdateBillOfMaterialAsync(Guid id, BillOfMaterialRequest request, CancellationToken cancellationToken);
     Task<BillOfMaterialResponse> SetBillOfMaterialStateAsync(Guid id, BillOfMaterialState state, string? concurrencyStamp, CancellationToken cancellationToken);
     Task<IReadOnlyList<WorkOrderResponse>> SearchWorkOrdersAsync(WorkOrderState? state, CancellationToken cancellationToken);
+    Task<WorkOrderPage> SearchWorkOrdersAsync(WorkOrderQuery query, CancellationToken cancellationToken);
     Task<WorkOrderResponse?> GetWorkOrderAsync(Guid id, CancellationToken cancellationToken);
     Task<WorkOrderResponse> CreateWorkOrderAsync(CreateWorkOrderRequest request, CancellationToken cancellationToken);
     Task<IReadOnlyList<WorkOrderMaterialAvailabilityResponse>> GetWorkOrderMaterialAvailabilityAsync(

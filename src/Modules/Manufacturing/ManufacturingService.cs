@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Claims;
 using System.Text.Json;
 using Erp.Abstractions.Auditing;
@@ -6,8 +7,10 @@ using Erp.Modules.Manufacturing.Contracts;
 using Erp.Modules.Products.Contracts;
 using Erp.Modules.Inventory.Contracts;
 using Erp.Abstractions.Persistence;
+using Erp.Abstractions.Observability;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace Erp.Modules.Manufacturing;
 
@@ -21,7 +24,8 @@ public sealed class ManufacturingService(
     IProductionStockWriter productionStock,
     IStockAvailability stockAvailability,
     IAuditLogWriter audit,
-    IBusinessTransactionCoordinator transactions) : IManufacturingService
+    IBusinessTransactionCoordinator transactions,
+    ILogger<ManufacturingService> logger) : IManufacturingService
 {
     public async Task<ProductionCapacityDto> GetProductionCapacityAsync(CancellationToken cancellationToken)
     {
@@ -32,37 +36,55 @@ public sealed class ManufacturingService(
     public async Task<ProductionCapacityDto> SetProductionCapacityAsync(SetProductionCapacityRequest request,
         CancellationToken cancellationToken)
     {
-        if (request.HoursPerDay <= 0 || request.HoursPerDay > 10000)
-            throw new ManufacturingValidationException(new Dictionary<string, string[]>
-            { ["hoursPerDay"] = ["Daily production capacity must be greater than zero and no more than 10,000 hours."] });
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var (tenant, company) = RequiredScope();
-        await LockProductionScheduleAsync(tenant, company, cancellationToken);
-        var policy = await database.ProductionCapacityPolicies.SingleOrDefaultAsync(cancellationToken);
-        if (policy is null)
+        using var activity = ActivitySources.Manufacturing.StartActivity("manufacturing.capacity.update", ActivityKind.Internal);
+        try
         {
-            if (!string.IsNullOrEmpty(request.ConcurrencyStamp)) throw new ManufacturingConcurrencyException();
-            policy = new ProductionCapacityPolicy
+            if (request.HoursPerDay <= 0 || request.HoursPerDay > 10000)
+                throw new ManufacturingValidationException(new Dictionary<string, string[]>
+                { ["hoursPerDay"] = ["Daily production capacity must be greater than zero and no more than 10,000 hours."] });
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<ManufacturingDbContext>();
+            var (tenant, company) = RequiredScope();
+            await LockProductionScheduleAsync(tenant, company, cancellationToken);
+            var policy = await txDb.ProductionCapacityPolicies.SingleOrDefaultAsync(cancellationToken);
+            if (policy is null)
             {
-                Id = Guid.NewGuid(),
-                TenantId = tenant,
-                CompanyId = company,
-                HoursPerDay = request.HoursPerDay,
-                ConcurrencyStamp = NewStamp()
-            };
-            database.ProductionCapacityPolicies.Add(policy);
+                if (!string.IsNullOrEmpty(request.ConcurrencyStamp)) throw new ManufacturingConcurrencyException();
+                policy = new ProductionCapacityPolicy
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenant,
+                    CompanyId = company,
+                    HoursPerDay = request.HoursPerDay,
+                    ConcurrencyStamp = NewStamp()
+                };
+                txDb.ProductionCapacityPolicies.Add(policy);
+            }
+            else
+            {
+                if (policy.ConcurrencyStamp != request.ConcurrencyStamp) throw new ManufacturingConcurrencyException();
+                policy.HoursPerDay = request.HoursPerDay;
+                policy.ConcurrencyStamp = NewStamp();
+            }
+            await SaveAsync(txDb, cancellationToken);
+            var result = new ProductionCapacityDto(policy.HoursPerDay, policy.ConcurrencyStamp);
+            await AuditAsync("manufacturing.capacity.updated", nameof(ProductionCapacityPolicy), policy.Id, null, result, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", tenant.ToString());
+            activity?.SetTag("erp.company_id", company.ToString());
+            activity?.SetTag("erp.hours_per_day", request.HoursPerDay);
+
+            ManufacturingLog.ProductionCapacityUpdated(logger, request.HoursPerDay, CurrentUserId());
+            ManufacturingMetrics.ProductionCapacityUpdated.Add(1);
+
+            return result;
         }
-        else
+        catch (Exception ex)
         {
-            if (policy.ConcurrencyStamp != request.ConcurrencyStamp) throw new ManufacturingConcurrencyException();
-            policy.HoursPerDay = request.HoursPerDay;
-            policy.ConcurrencyStamp = NewStamp();
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
         }
-        await SaveAsync(cancellationToken);
-        var result = new ProductionCapacityDto(policy.HoursPerDay, policy.ConcurrencyStamp);
-        await AuditAsync("manufacturing.capacity.updated", nameof(ProductionCapacityPolicy), policy.Id, null, result, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return result;
     }
 
     public async Task<IReadOnlyList<BillOfMaterialResponse>> SearchBillOfMaterialsAsync(
@@ -79,6 +101,39 @@ public sealed class ManufacturingService(
         return items.Select(ToResponse).ToArray();
     }
 
+    public async Task<BillOfMaterialPage> SearchBillOfMaterialsAsync(BillOfMaterialQuery query, CancellationToken cancellationToken)
+    {
+        var baseQuery = database.BillsOfMaterial.AsNoTracking().AsQueryable();
+        if (query.State.HasValue) baseQuery = baseQuery.Where(x => x.State == query.State);
+        if (!string.IsNullOrWhiteSpace(query.Search))
+        {
+            var value = query.Search.Trim();
+            baseQuery = baseQuery.Where(x => x.Number.Contains(value) || x.ProductSku.Contains(value) || x.ProductName.Contains(value));
+        }
+
+        var total = await baseQuery.CountAsync(cancellationToken);
+        var effectiveSort = query.Sort?.ToLowerInvariant() switch
+        {
+            "product" => "product",
+            "state" => "state",
+            "created" => "created",
+            _ => "number"
+        };
+        var ordered = effectiveSort switch
+        {
+            "product" => query.Descending ? baseQuery.OrderByDescending(x => x.ProductSku) : baseQuery.OrderBy(x => x.ProductSku),
+            "state" => query.Descending ? baseQuery.OrderByDescending(x => x.State) : baseQuery.OrderBy(x => x.State),
+            "created" => query.Descending ? baseQuery.OrderByDescending(x => x.CreatedAtUtc) : baseQuery.OrderBy(x => x.CreatedAtUtc),
+            _ => query.Descending ? baseQuery.OrderByDescending(x => x.Number) : baseQuery.OrderBy(x => x.Number)
+        };
+        var items = await ordered
+            .Include(x => x.Components)
+            .Skip((query.Page - 1) * query.PageSize)
+            .Take(query.PageSize)
+            .ToListAsync(cancellationToken);
+        return new BillOfMaterialPage(query.Page, query.PageSize, total, items.Select(ToResponse).ToArray());
+    }
+
     public async Task<BillOfMaterialResponse?> GetBillOfMaterialAsync(Guid id, CancellationToken cancellationToken)
     {
         var item = await database.BillsOfMaterial.AsNoTracking().Include(x => x.Components)
@@ -89,133 +144,195 @@ public sealed class ManufacturingService(
     public async Task<BillOfMaterialResponse> CreateBillOfMaterialAsync(
         BillOfMaterialRequest request, CancellationToken cancellationToken)
     {
-        var products = await ValidateBillOfMaterialAsync(request, cancellationToken);
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var (tenant, company) = RequiredScope();
-        var now = clock.UtcNow;
-        var actor = CurrentUserId();
-        var item = new BillOfMaterial
+        using var activity = ActivitySources.Manufacturing.StartActivity("manufacturing.bom.create", ActivityKind.Internal);
+        try
         {
-            Id = Guid.NewGuid(),
-            TenantId = tenant,
-            CompanyId = company,
-            Number = NormalizeNumber(request.Number, "BOM"),
-            ProductId = request.ProductId,
-            ProductSku = products[request.ProductId].Sku,
-            ProductName = products[request.ProductId].Name,
-            Revision = NormalizeRequired(request.Revision, "revision", 30),
-            OutputQuantity = request.OutputQuantity,
-            OutputUnitCode = products[request.ProductId].SalesUnitCode,
-            State = BillOfMaterialState.Draft,
-            Notes = NormalizeOptional(request.Notes, 2000),
-            CreatedAtUtc = now,
-            UpdatedAtUtc = now,
-            CreatedBy = actor,
-            UpdatedBy = actor,
-            ConcurrencyStamp = NewStamp()
-        };
-        item.Components = request.Components!.Select(line => new BillOfMaterialLine
+            var products = await ValidateBillOfMaterialAsync(request, cancellationToken);
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<ManufacturingDbContext>();
+            var (tenant, company) = RequiredScope();
+            var now = clock.UtcNow;
+            var actor = CurrentUserId();
+            var item = new BillOfMaterial
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenant,
+                CompanyId = company,
+                Number = NormalizeNumber(request.Number, "BOM"),
+                ProductId = request.ProductId,
+                ProductSku = products[request.ProductId].Sku,
+                ProductName = products[request.ProductId].Name,
+                Revision = NormalizeRequired(request.Revision, "revision", 30),
+                OutputQuantity = request.OutputQuantity,
+                OutputUnitCode = products[request.ProductId].SalesUnitCode,
+                State = BillOfMaterialState.Draft,
+                Notes = NormalizeOptional(request.Notes, 2000),
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+                CreatedBy = actor,
+                UpdatedBy = actor,
+                ConcurrencyStamp = NewStamp()
+            };
+            item.Components = request.Components!.Select(line => new BillOfMaterialLine
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenant,
+                CompanyId = company,
+                BillOfMaterialId = item.Id,
+                ComponentProductId = line.ComponentProductId,
+                ComponentSku = products[line.ComponentProductId].Sku,
+                ComponentName = products[line.ComponentProductId].Name,
+                Quantity = line.Quantity,
+                StandardUnitCost = line.StandardUnitCost,
+                UnitCode = products[line.ComponentProductId].SalesUnitCode,
+                Notes = NormalizeOptional(line.Notes, 1000),
+                CreatedAtUtc = now,
+                CreatedBy = actor
+            }).ToList();
+            if (await txDb.BillsOfMaterial.AnyAsync(x => x.Number == item.Number, cancellationToken))
+                throw new ManufacturingConflictException("A bill of materials with that number already exists.");
+            txDb.BillsOfMaterial.Add(item);
+            await SaveAsync(txDb, cancellationToken);
+            var result = ToResponse(item);
+            await AuditAsync("manufacturing.bill-of-material.created", nameof(BillOfMaterial), item.Id, null, result, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", tenant.ToString());
+            activity?.SetTag("erp.company_id", company.ToString());
+            activity?.SetTag("erp.bom_id", item.Id.ToString());
+            activity?.SetTag("erp.bom_number", item.Number);
+            activity?.SetTag("erp.product_id", item.ProductId.ToString());
+            activity?.SetTag("erp.component_count", item.Components.Count);
+
+            ManufacturingLog.BillOfMaterialCreated(logger, item.Id, item.Number, item.ProductId);
+            ManufacturingMetrics.BillsOfMaterialCreated.Add(1);
+
+            return result;
+        }
+        catch (Exception ex)
         {
-            Id = Guid.NewGuid(),
-            TenantId = tenant,
-            CompanyId = company,
-            BillOfMaterialId = item.Id,
-            ComponentProductId = line.ComponentProductId,
-            ComponentSku = products[line.ComponentProductId].Sku,
-            ComponentName = products[line.ComponentProductId].Name,
-            Quantity = line.Quantity,
-            StandardUnitCost = line.StandardUnitCost,
-            UnitCode = products[line.ComponentProductId].SalesUnitCode,
-            Notes = NormalizeOptional(line.Notes, 1000),
-            CreatedAtUtc = now,
-            CreatedBy = actor
-        }).ToList();
-        if (await database.BillsOfMaterial.AnyAsync(x => x.Number == item.Number, cancellationToken))
-            throw new ManufacturingConflictException("A bill of materials with that number already exists.");
-        database.BillsOfMaterial.Add(item);
-        await SaveAsync(cancellationToken);
-        var result = ToResponse(item);
-        await AuditAsync("manufacturing.bill-of-material.created", nameof(BillOfMaterial), item.Id, null, result, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return result;
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
+        }
     }
 
     public async Task<BillOfMaterialResponse> UpdateBillOfMaterialAsync(
         Guid id, BillOfMaterialRequest request, CancellationToken cancellationToken)
     {
-        var products = await ValidateBillOfMaterialAsync(request, cancellationToken);
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var item = await database.BillsOfMaterial.Include(x => x.Components)
-            .SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
-            ?? throw new KeyNotFoundException();
-        CheckStamp(item.ConcurrencyStamp, request.ConcurrencyStamp);
-        if (item.State != BillOfMaterialState.Draft)
-            throw new ManufacturingConflictException("Only a draft bill of materials can be edited.");
-        var before = ToResponse(item);
-        var number = NormalizeNumber(request.Number, "BOM");
-        if (await database.BillsOfMaterial.AnyAsync(x => x.Id != id && x.Number == number, cancellationToken))
-            throw new ManufacturingConflictException("A bill of materials with that number already exists.");
-        var (tenant, company) = RequiredScope();
-        var now = clock.UtcNow;
-        var actor = CurrentUserId();
-        database.BillOfMaterialLines.RemoveRange(item.Components);
-        item.Number = number;
-        item.ProductId = request.ProductId;
-        item.ProductSku = products[request.ProductId].Sku;
-        item.ProductName = products[request.ProductId].Name;
-        item.Revision = NormalizeRequired(request.Revision, "revision", 30);
-        item.OutputQuantity = request.OutputQuantity;
-        item.OutputUnitCode = products[request.ProductId].SalesUnitCode;
-        item.Notes = NormalizeOptional(request.Notes, 2000);
-        item.UpdatedAtUtc = now;
-        item.UpdatedBy = actor;
-        item.ConcurrencyStamp = NewStamp();
-        item.Components = request.Components!.Select(line => new BillOfMaterialLine
+        using var activity = ActivitySources.Manufacturing.StartActivity("manufacturing.bom.update", ActivityKind.Internal);
+        try
         {
-            Id = Guid.NewGuid(),
-            TenantId = tenant,
-            CompanyId = company,
-            BillOfMaterialId = item.Id,
-            ComponentProductId = line.ComponentProductId,
-            ComponentSku = products[line.ComponentProductId].Sku,
-            ComponentName = products[line.ComponentProductId].Name,
-            Quantity = line.Quantity,
-            StandardUnitCost = line.StandardUnitCost,
-            UnitCode = products[line.ComponentProductId].SalesUnitCode,
-            Notes = NormalizeOptional(line.Notes, 1000),
-            CreatedAtUtc = now,
-            CreatedBy = actor
-        }).ToList();
-        await SaveAsync(cancellationToken);
-        var result = ToResponse(item);
-        await AuditAsync("manufacturing.bill-of-material.updated", nameof(BillOfMaterial), item.Id, before, result, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return result;
+            var products = await ValidateBillOfMaterialAsync(request, cancellationToken);
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<ManufacturingDbContext>();
+            var item = await txDb.BillsOfMaterial.Include(x => x.Components)
+                .SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+                ?? throw new KeyNotFoundException();
+            CheckStamp(item.ConcurrencyStamp, request.ConcurrencyStamp);
+            if (item.State != BillOfMaterialState.Draft)
+                throw new ManufacturingConflictException("Only a draft bill of materials can be edited.");
+            var before = ToResponse(item);
+            var number = NormalizeNumber(request.Number, "BOM");
+            if (await txDb.BillsOfMaterial.AnyAsync(x => x.Id != id && x.Number == number, cancellationToken))
+                throw new ManufacturingConflictException("A bill of materials with that number already exists.");
+            var (tenant, company) = RequiredScope();
+            var now = clock.UtcNow;
+            var actor = CurrentUserId();
+            txDb.BillOfMaterialLines.RemoveRange(item.Components);
+            item.Number = number;
+            item.ProductId = request.ProductId;
+            item.ProductSku = products[request.ProductId].Sku;
+            item.ProductName = products[request.ProductId].Name;
+            item.Revision = NormalizeRequired(request.Revision, "revision", 30);
+            item.OutputQuantity = request.OutputQuantity;
+            item.OutputUnitCode = products[request.ProductId].SalesUnitCode;
+            item.Notes = NormalizeOptional(request.Notes, 2000);
+            item.UpdatedAtUtc = now;
+            item.UpdatedBy = actor;
+            item.ConcurrencyStamp = NewStamp();
+            item.Components = request.Components!.Select(line => new BillOfMaterialLine
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenant,
+                CompanyId = company,
+                BillOfMaterialId = item.Id,
+                ComponentProductId = line.ComponentProductId,
+                ComponentSku = products[line.ComponentProductId].Sku,
+                ComponentName = products[line.ComponentProductId].Name,
+                Quantity = line.Quantity,
+                StandardUnitCost = line.StandardUnitCost,
+                UnitCode = products[line.ComponentProductId].SalesUnitCode,
+                Notes = NormalizeOptional(line.Notes, 1000),
+                CreatedAtUtc = now,
+                CreatedBy = actor
+            }).ToList();
+            await SaveAsync(txDb, cancellationToken);
+            var result = ToResponse(item);
+            await AuditAsync("manufacturing.bill-of-material.updated", nameof(BillOfMaterial), item.Id, before, result, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", tenant.ToString());
+            activity?.SetTag("erp.company_id", company.ToString());
+            activity?.SetTag("erp.bom_id", item.Id.ToString());
+            activity?.SetTag("erp.bom_number", item.Number);
+            activity?.SetTag("erp.component_count", item.Components.Count);
+
+            ManufacturingLog.BillOfMaterialUpdated(logger, item.Id, CurrentUserId());
+            ManufacturingMetrics.BillsOfMaterialUpdated.Add(1);
+
+            return result;
+        }
+        catch (Exception ex)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
+        }
     }
 
     public async Task<BillOfMaterialResponse> SetBillOfMaterialStateAsync(
         Guid id, BillOfMaterialState state, string? concurrencyStamp, CancellationToken cancellationToken)
     {
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var item = await database.BillsOfMaterial.Include(x => x.Components)
-            .SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw new KeyNotFoundException();
-        CheckStamp(item.ConcurrencyStamp, concurrencyStamp);
-        var before = ToResponse(item);
-        if (!((item.State == BillOfMaterialState.Draft && state == BillOfMaterialState.Active) ||
-              (item.State == BillOfMaterialState.Active && state == BillOfMaterialState.Retired)))
-            throw new ManufacturingConflictException("Bills of materials may only move from Draft to Active or Active to Retired.");
-        item.State = state;
-        item.UpdatedAtUtc = clock.UtcNow;
-        item.UpdatedBy = CurrentUserId();
-        item.ConcurrencyStamp = NewStamp();
-        await SaveAsync(cancellationToken);
-        var result = ToResponse(item);
-        var action = state == BillOfMaterialState.Active
-            ? "manufacturing.bill-of-material.activated"
-            : "manufacturing.bill-of-material.retired";
-        await AuditAsync(action, nameof(BillOfMaterial), item.Id, before, result, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return result;
+        using var activity = ActivitySources.Manufacturing.StartActivity("manufacturing.bom.state_change", ActivityKind.Internal);
+        try
+        {
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<ManufacturingDbContext>();
+            var item = await txDb.BillsOfMaterial.Include(x => x.Components)
+                .SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw new KeyNotFoundException();
+            CheckStamp(item.ConcurrencyStamp, concurrencyStamp);
+            var before = ToResponse(item);
+            var fromState = item.State.ToString();
+            if (!((item.State == BillOfMaterialState.Draft && state == BillOfMaterialState.Active) ||
+                  (item.State == BillOfMaterialState.Active && state == BillOfMaterialState.Retired)))
+                throw new ManufacturingConflictException("Bills of materials may only move from Draft to Active or Active to Retired.");
+            item.State = state;
+            item.UpdatedAtUtc = clock.UtcNow;
+            item.UpdatedBy = CurrentUserId();
+            item.ConcurrencyStamp = NewStamp();
+            await SaveAsync(txDb, cancellationToken);
+            var result = ToResponse(item);
+            var action = state == BillOfMaterialState.Active
+                ? "manufacturing.bill-of-material.activated"
+                : "manufacturing.bill-of-material.retired";
+            await AuditAsync(action, nameof(BillOfMaterial), item.Id, before, result, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", item.TenantId.ToString());
+            activity?.SetTag("erp.company_id", item.CompanyId.ToString());
+            activity?.SetTag("erp.bom_id", item.Id.ToString());
+            activity?.SetTag("erp.from_state", fromState);
+            activity?.SetTag("erp.to_state", state.ToString());
+
+            ManufacturingLog.BillOfMaterialStateChanged(logger, item.Id, fromState, state.ToString(), CurrentUserId());
+            ManufacturingMetrics.BillsOfMaterialStateChanged.Add(1);
+
+            return result;
+        }
+        catch (Exception ex)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
+        }
     }
 
     public async Task<IReadOnlyList<WorkOrderResponse>> SearchWorkOrdersAsync(
@@ -226,6 +343,40 @@ public sealed class ManufacturingService(
         var items = await query.OrderByDescending(x => x.CreatedAtUtc).Take(200)
             .ToListAsync(cancellationToken);
         return items.Select(ToResponse).ToArray();
+    }
+
+    public async Task<WorkOrderPage> SearchWorkOrdersAsync(WorkOrderQuery query, CancellationToken cancellationToken)
+    {
+        var baseQuery = database.WorkOrders.AsNoTracking().AsQueryable();
+        if (query.State.HasValue) baseQuery = baseQuery.Where(x => x.State == query.State);
+        if (!string.IsNullOrWhiteSpace(query.Search))
+        {
+            var value = query.Search.Trim();
+            baseQuery = baseQuery.Where(x => x.Number.Contains(value) || x.ProductSku.Contains(value) || x.ProductName.Contains(value));
+        }
+
+        var total = await baseQuery.CountAsync(cancellationToken);
+        var effectiveSort = query.Sort?.ToLowerInvariant() switch
+        {
+            "number" => "number",
+            "product" => "product",
+            "state" => "state",
+            "date" => "date",
+            _ => "created"
+        };
+        var ordered = effectiveSort switch
+        {
+            "number" => query.Descending ? baseQuery.OrderByDescending(x => x.Number) : baseQuery.OrderBy(x => x.Number),
+            "product" => query.Descending ? baseQuery.OrderByDescending(x => x.ProductSku) : baseQuery.OrderBy(x => x.ProductSku),
+            "state" => query.Descending ? baseQuery.OrderByDescending(x => x.State) : baseQuery.OrderBy(x => x.State),
+            "date" => query.Descending ? baseQuery.OrderByDescending(x => x.CreatedAtUtc) : baseQuery.OrderBy(x => x.CreatedAtUtc),
+            _ => query.Descending ? baseQuery.OrderByDescending(x => x.CreatedAtUtc) : baseQuery.OrderBy(x => x.CreatedAtUtc)
+        };
+        var items = await ordered
+            .Skip((query.Page - 1) * query.PageSize)
+            .Take(query.PageSize)
+            .ToListAsync(cancellationToken);
+        return new WorkOrderPage(query.Page, query.PageSize, total, items.Select(ToResponse).ToArray());
     }
 
     public async Task<WorkOrderResponse?> GetWorkOrderAsync(Guid id, CancellationToken cancellationToken)
@@ -271,165 +422,236 @@ public sealed class ManufacturingService(
     public async Task<WorkOrderResponse> CreateWorkOrderAsync(
         CreateWorkOrderRequest request, CancellationToken cancellationToken)
     {
-        var errors = new Dictionary<string, string[]>();
-        if (request.BillOfMaterialId == Guid.Empty) errors["billOfMaterialId"] = ["A bill of materials is required."];
-        if (request.PlannedQuantity <= 0) errors["plannedQuantity"] = ["Planned quantity must be greater than zero."];
-        if (request.PlannedLaborHours <= 0) errors["plannedLaborHours"] = ["Planned labor hours must be greater than zero."];
-        var costCurrency = request.CostCurrencyCode?.Trim().ToUpperInvariant();
-        if (costCurrency is null || costCurrency.Length != 3 || costCurrency.Any(x => x is < 'A' or > 'Z'))
-            errors["costCurrencyCode"] = ["Enter a three-letter ISO currency code for production costs."];
-        if (request.InventoryLocationId is null || request.InventoryLocationId == Guid.Empty)
-            errors["inventoryLocationId"] = ["Choose an active internal inventory location for material issue and finished output."];
-        if (request.PlannedStartDate.HasValue && request.PlannedEndDate.HasValue &&
-            request.PlannedEndDate < request.PlannedStartDate)
-            errors["plannedEndDate"] = ["Planned end date cannot precede the start date."];
-        if (errors.Count != 0) throw new ManufacturingValidationException(errors);
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var bom = await database.BillsOfMaterial.AsNoTracking().Include(x => x.Components)
-            .SingleOrDefaultAsync(x => x.Id == request.BillOfMaterialId, cancellationToken)
-            ?? throw new KeyNotFoundException();
-        if (bom.State != BillOfMaterialState.Active)
-            throw new ManufacturingConflictException("Work orders can only be created from an active bill of materials.");
-        var (tenant, company) = RequiredScope();
-        var number = NormalizeNumber(request.Number, "WO");
-        if (await database.WorkOrders.AnyAsync(x => x.Number == number, cancellationToken))
-            throw new ManufacturingConflictException("A work order with that number already exists.");
-        var now = clock.UtcNow;
-        var actor = CurrentUserId();
-        var item = new WorkOrder
+        using var activity = ActivitySources.Manufacturing.StartActivity("manufacturing.work_order.create", ActivityKind.Internal);
+        try
         {
-            Id = Guid.NewGuid(),
-            TenantId = tenant,
-            CompanyId = company,
-            Number = number,
-            BillOfMaterialId = bom.Id,
-            BillOfMaterialNumber = bom.Number,
-            BillOfMaterialRevision = bom.Revision,
-            ProductId = bom.ProductId,
-            ProductSku = bom.ProductSku,
-            ProductName = bom.ProductName,
-            PlannedQuantity = request.PlannedQuantity,
-            PlannedLaborHours = request.PlannedLaborHours,
-            PlannedMaterialCost = decimal.Round(bom.Components.Sum(x => x.Quantity / bom.OutputQuantity *
-                request.PlannedQuantity * x.StandardUnitCost), 2, MidpointRounding.AwayFromZero),
-            CostCurrencyCode = costCurrency!,
-            InventoryLocationId = request.InventoryLocationId,
-            UnitCode = bom.OutputUnitCode,
-            State = WorkOrderState.Draft,
-            PlannedStartDate = request.PlannedStartDate,
-            PlannedEndDate = request.PlannedEndDate,
-            Notes = NormalizeOptional(request.Notes, 2000),
-            CreatedAtUtc = now,
-            UpdatedAtUtc = now,
-            CreatedBy = actor,
-            UpdatedBy = actor,
-            ConcurrencyStamp = NewStamp()
-        };
-        database.WorkOrders.Add(item);
-        await SaveAsync(cancellationToken);
-        var result = ToResponse(item);
-        await AuditAsync("manufacturing.work-order.created", nameof(WorkOrder), item.Id, null, result, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return result;
+            var errors = new Dictionary<string, string[]>();
+            if (request.BillOfMaterialId == Guid.Empty) errors["billOfMaterialId"] = ["A bill of materials is required."];
+            if (request.PlannedQuantity <= 0) errors["plannedQuantity"] = ["Planned quantity must be greater than zero."];
+            if (request.PlannedLaborHours <= 0) errors["plannedLaborHours"] = ["Planned labor hours must be greater than zero."];
+            var costCurrency = request.CostCurrencyCode?.Trim().ToUpperInvariant();
+            if (costCurrency is null || costCurrency.Length != 3 || costCurrency.Any(x => x is < 'A' or > 'Z'))
+                errors["costCurrencyCode"] = ["Enter a three-letter ISO currency code for production costs."];
+            if (request.InventoryLocationId is null || request.InventoryLocationId == Guid.Empty)
+                errors["inventoryLocationId"] = ["Choose an active internal inventory location for material issue and finished output."];
+            if (request.PlannedStartDate.HasValue && request.PlannedEndDate.HasValue &&
+                request.PlannedEndDate < request.PlannedStartDate)
+                errors["plannedEndDate"] = ["Planned end date cannot precede the start date."];
+            if (errors.Count != 0) throw new ManufacturingValidationException(errors);
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<ManufacturingDbContext>();
+            var bom = await txDb.BillsOfMaterial.AsNoTracking().Include(x => x.Components)
+                .SingleOrDefaultAsync(x => x.Id == request.BillOfMaterialId, cancellationToken)
+                ?? throw new KeyNotFoundException();
+            if (bom.State != BillOfMaterialState.Active)
+                throw new ManufacturingConflictException("Work orders can only be created from an active bill of materials.");
+            var (tenant, company) = RequiredScope();
+            var number = NormalizeNumber(request.Number, "WO");
+            if (await txDb.WorkOrders.AnyAsync(x => x.Number == number, cancellationToken))
+                throw new ManufacturingConflictException("A work order with that number already exists.");
+            var now = clock.UtcNow;
+            var actor = CurrentUserId();
+            var item = new WorkOrder
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenant,
+                CompanyId = company,
+                Number = number,
+                BillOfMaterialId = bom.Id,
+                BillOfMaterialNumber = bom.Number,
+                BillOfMaterialRevision = bom.Revision,
+                ProductId = bom.ProductId,
+                ProductSku = bom.ProductSku,
+                ProductName = bom.ProductName,
+                PlannedQuantity = request.PlannedQuantity,
+                PlannedLaborHours = request.PlannedLaborHours,
+                PlannedMaterialCost = decimal.Round(bom.Components.Sum(x => x.Quantity / bom.OutputQuantity *
+                    request.PlannedQuantity * x.StandardUnitCost), 2, MidpointRounding.AwayFromZero),
+                CostCurrencyCode = costCurrency!,
+                InventoryLocationId = request.InventoryLocationId,
+                UnitCode = bom.OutputUnitCode,
+                State = WorkOrderState.Draft,
+                PlannedStartDate = request.PlannedStartDate,
+                PlannedEndDate = request.PlannedEndDate,
+                Notes = NormalizeOptional(request.Notes, 2000),
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+                CreatedBy = actor,
+                UpdatedBy = actor,
+                ConcurrencyStamp = NewStamp()
+            };
+            txDb.WorkOrders.Add(item);
+            await SaveAsync(txDb, cancellationToken);
+            var result = ToResponse(item);
+            await AuditAsync("manufacturing.work-order.created", nameof(WorkOrder), item.Id, null, result, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", tenant.ToString());
+            activity?.SetTag("erp.company_id", company.ToString());
+            activity?.SetTag("erp.work_order_id", item.Id.ToString());
+            activity?.SetTag("erp.work_order_number", item.Number);
+            activity?.SetTag("erp.bom_id", item.BillOfMaterialId.ToString());
+            activity?.SetTag("erp.product_id", item.ProductId.ToString());
+            activity?.SetTag("erp.planned_quantity", item.PlannedQuantity);
+            activity?.SetTag("erp.planned_labor_hours", item.PlannedLaborHours);
+
+            ManufacturingLog.WorkOrderCreated(logger, item.Id, item.Number, item.BillOfMaterialId, item.PlannedQuantity);
+            ManufacturingMetrics.WorkOrdersCreated.Add(1);
+            ManufacturingMetrics.WorkOrderPlannedQuantity.Record((double)item.PlannedQuantity);
+
+            return result;
+        }
+        catch (Exception ex)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
+        }
     }
 
     public async Task<WorkOrderResponse> TransitionWorkOrderAsync(
         Guid id, ChangeWorkOrderStateRequest request, CancellationToken cancellationToken)
     {
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var item = await database.WorkOrders.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
-            ?? throw new KeyNotFoundException();
-        CheckStamp(item.ConcurrencyStamp, request.ConcurrencyStamp);
-        var before = ToResponse(item);
-        var state = request.State;
-        var valid = (item.State, state) is
-            (WorkOrderState.Draft, WorkOrderState.Released or WorkOrderState.Cancelled) or
-            (WorkOrderState.Released, WorkOrderState.InProgress or WorkOrderState.Cancelled) or
-            (WorkOrderState.InProgress, WorkOrderState.Completed or WorkOrderState.Cancelled);
-        if (!valid) throw new ManufacturingConflictException($"Work order cannot move from {item.State} to {state}.");
-        if (state == WorkOrderState.Released)
+        using var activity = ActivitySources.Manufacturing.StartActivity("manufacturing.work_order.transition", ActivityKind.Internal);
+        try
         {
-            if (item.InventoryLocationId is not Guid reserveLocationId)
-                throw new ManufacturingConflictException("Choose an inventory location before releasing this work order.");
-            await ValidateProductionCapacityAsync(item, cancellationToken);
-            var releaseBill = await database.BillsOfMaterial.AsNoTracking().Include(x => x.Components)
-                .SingleOrDefaultAsync(x => x.Id == item.BillOfMaterialId, cancellationToken)
-                ?? throw new ManufacturingConflictException("The work order bill of materials is unavailable.");
-            try
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<ManufacturingDbContext>();
+            var item = await txDb.WorkOrders.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+                ?? throw new KeyNotFoundException();
+            CheckStamp(item.ConcurrencyStamp, request.ConcurrencyStamp);
+            var before = ToResponse(item);
+            var fromState = item.State.ToString();
+            var state = request.State;
+            var valid = (item.State, state) is
+                (WorkOrderState.Draft, WorkOrderState.Released or WorkOrderState.Cancelled) or
+                (WorkOrderState.Released, WorkOrderState.InProgress or WorkOrderState.Cancelled) or
+                (WorkOrderState.InProgress, WorkOrderState.Completed or WorkOrderState.Cancelled);
+            if (!valid) throw new ManufacturingConflictException($"Work order cannot move from {item.State} to {state}.");
+
+            if (state == WorkOrderState.Released)
             {
-                await productionStock.ReserveProductionMaterialsAsync(item.Id, reserveLocationId,
-                    MaterialRequirements(releaseBill, item.PlannedQuantity), cancellationToken);
+                if (item.InventoryLocationId is not Guid reserveLocationId)
+                    throw new ManufacturingConflictException("Choose an inventory location before releasing this work order.");
+                await ValidateProductionCapacityAsync(item, cancellationToken);
+                var releaseBill = await txDb.BillsOfMaterial.AsNoTracking().Include(x => x.Components)
+                    .SingleOrDefaultAsync(x => x.Id == item.BillOfMaterialId, cancellationToken)
+                    ?? throw new ManufacturingConflictException("The work order bill of materials is unavailable.");
+                try
+                {
+                    await productionStock.ReserveProductionMaterialsAsync(item.Id, reserveLocationId,
+                        MaterialRequirements(releaseBill, item.PlannedQuantity), cancellationToken);
+                }
+                catch (ProductionStockConflictException exception)
+                {
+                    ManufacturingLog.WorkOrderMaterialReservationFailed(logger, item.Id, exception.Message);
+                    throw new ManufacturingConflictException(exception.Message);
+                }
             }
-            catch (ProductionStockConflictException exception)
+            if (state == WorkOrderState.Cancelled)
             {
-                throw new ManufacturingConflictException(exception.Message);
+                try { await productionStock.ReleaseProductionMaterialsAsync(item.Id, cancellationToken); }
+                catch (ProductionStockConflictException exception)
+                { throw new ManufacturingConflictException(exception.Message); }
             }
+            if (state == WorkOrderState.Completed)
+            {
+                var actualQuantity = request.ActualOutputQuantity ?? item.PlannedQuantity;
+                if (actualQuantity <= 0) throw new ManufacturingValidationException(
+                    new Dictionary<string, string[]> { ["actualOutputQuantity"] = ["Actual output quantity must be greater than zero."] });
+                var actualLaborHours = request.ActualLaborHours ?? item.PlannedLaborHours;
+                var actualMaterialCost = request.ActualMaterialCost ?? item.PlannedMaterialCost;
+                var actualLaborCost = request.ActualLaborCost ?? 0m;
+                var actualOverheadCost = request.ActualOverheadCost ?? 0m;
+                if (actualLaborHours < 0 || actualMaterialCost < 0 || actualLaborCost < 0 || actualOverheadCost < 0)
+                    throw new ManufacturingValidationException(new Dictionary<string, string[]>
+                    { ["costs"] = ["Actual hours and production costs cannot be negative."] });
+                if (item.InventoryLocationId is not Guid locationId)
+                    throw new ManufacturingConflictException("This work order has no inventory location. Cancel it and create a new work order with a production location.");
+                var bill = await txDb.BillsOfMaterial.AsNoTracking().Include(x => x.Components)
+                    .SingleOrDefaultAsync(x => x.Id == item.BillOfMaterialId, cancellationToken)
+                    ?? throw new ManufacturingConflictException("The work order bill of materials is unavailable.");
+                var materialIssues = MaterialRequirements(bill, actualQuantity);
+                try
+                {
+                    await productionStock.CompleteProductionAsync(item.Id, locationId,
+                        DateOnly.FromDateTime(clock.UtcNow.UtcDateTime), materialIssues, item.ProductId, actualQuantity,
+                        cancellationToken);
+                }
+                catch (ProductionStockConflictException exception)
+                {
+                    throw new ManufacturingConflictException(exception.Message);
+                }
+                item.CompletedQuantity = actualQuantity;
+                item.ActualLaborHours = actualLaborHours;
+                item.ActualMaterialCost = decimal.Round(actualMaterialCost, 2, MidpointRounding.AwayFromZero);
+                item.ActualLaborCost = decimal.Round(actualLaborCost, 2, MidpointRounding.AwayFromZero);
+                item.ActualOverheadCost = decimal.Round(actualOverheadCost, 2, MidpointRounding.AwayFromZero);
+                item.TotalProductionCost = decimal.Round(actualMaterialCost + actualLaborCost + actualOverheadCost,
+                    2, MidpointRounding.AwayFromZero);
+            }
+            var now = clock.UtcNow;
+            var actor = CurrentUserId();
+            txDb.WorkOrderStatusHistory.Add(new WorkOrderStatusHistory
+            {
+                Id = Guid.NewGuid(),
+                TenantId = item.TenantId,
+                CompanyId = item.CompanyId,
+                WorkOrderId = item.Id,
+                FromState = item.State,
+                ToState = state,
+                ChangedAtUtc = now,
+                ChangedBy = actor,
+                Notes = NormalizeOptional(request.Notes, 2000)
+            });
+            item.State = state;
+            item.UpdatedAtUtc = now;
+            item.UpdatedBy = actor;
+            item.ConcurrencyStamp = NewStamp();
+            await SaveAsync(txDb, cancellationToken);
+            var result = ToResponse(item);
+            await AuditAsync("manufacturing.work-order.state-changed", nameof(WorkOrder), item.Id, before, result, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", item.TenantId.ToString());
+            activity?.SetTag("erp.company_id", item.CompanyId.ToString());
+            activity?.SetTag("erp.work_order_id", item.Id.ToString());
+            activity?.SetTag("erp.from_state", fromState);
+            activity?.SetTag("erp.to_state", state.ToString());
+
+            ManufacturingLog.WorkOrderStateChanged(logger, item.Id, fromState, state.ToString(), CurrentUserId());
+            ManufacturingMetrics.WorkOrdersStateChanged.Add(1);
+
+            if (state == WorkOrderState.Released)
+            {
+                var releaseBill = await txDb.BillsOfMaterial.AsNoTracking().Include(x => x.Components)
+                    .SingleOrDefaultAsync(x => x.Id == item.BillOfMaterialId, cancellationToken);
+                var materialCount = releaseBill?.Components?.Count ?? 0;
+                ManufacturingLog.WorkOrderMaterialsReserved(logger, item.Id, materialCount);
+                ManufacturingMetrics.WorkOrdersMaterialsReserved.Add(1);
+            }
+            else if (state == WorkOrderState.Completed)
+            {
+                var completedQty = item.CompletedQuantity ?? 0m;
+                var actualLaborHours = item.ActualLaborHours ?? 0m;
+                var totalProductionCost = item.TotalProductionCost ?? 0m;
+
+                ManufacturingLog.WorkOrderCompleted(logger, item.Id, completedQty, actualLaborHours);
+                ManufacturingMetrics.WorkOrdersCompleted.Add(1);
+                ManufacturingMetrics.WorkOrderActualLaborHours.Record((double)actualLaborHours);
+                ManufacturingMetrics.WorkOrderTotalProductionCost.Record((double)totalProductionCost);
+            }
+            else if (state == WorkOrderState.Cancelled)
+            {
+                ManufacturingMetrics.WorkOrdersCancelled.Add(1);
+            }
+
+            return result;
         }
-        if (state == WorkOrderState.Cancelled)
+        catch (Exception ex)
         {
-            try { await productionStock.ReleaseProductionMaterialsAsync(item.Id, cancellationToken); }
-            catch (ProductionStockConflictException exception)
-            { throw new ManufacturingConflictException(exception.Message); }
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
         }
-        if (state == WorkOrderState.Completed)
-        {
-            var actualQuantity = request.ActualOutputQuantity ?? item.PlannedQuantity;
-            if (actualQuantity <= 0) throw new ManufacturingValidationException(
-                new Dictionary<string, string[]> { ["actualOutputQuantity"] = ["Actual output quantity must be greater than zero."] });
-            var actualLaborHours = request.ActualLaborHours ?? item.PlannedLaborHours;
-            var actualMaterialCost = request.ActualMaterialCost ?? item.PlannedMaterialCost;
-            var actualLaborCost = request.ActualLaborCost ?? 0m;
-            var actualOverheadCost = request.ActualOverheadCost ?? 0m;
-            if (actualLaborHours < 0 || actualMaterialCost < 0 || actualLaborCost < 0 || actualOverheadCost < 0)
-                throw new ManufacturingValidationException(new Dictionary<string, string[]>
-                { ["costs"] = ["Actual hours and production costs cannot be negative."] });
-            if (item.InventoryLocationId is not Guid locationId)
-                throw new ManufacturingConflictException("This work order has no inventory location. Cancel it and create a new work order with a production location.");
-            var bill = await database.BillsOfMaterial.AsNoTracking().Include(x => x.Components)
-                .SingleOrDefaultAsync(x => x.Id == item.BillOfMaterialId, cancellationToken)
-                ?? throw new ManufacturingConflictException("The work order bill of materials is unavailable.");
-            var materialIssues = MaterialRequirements(bill, actualQuantity);
-            try
-            {
-                await productionStock.CompleteProductionAsync(item.Id, locationId,
-                    DateOnly.FromDateTime(clock.UtcNow.UtcDateTime), materialIssues, item.ProductId, actualQuantity,
-                    cancellationToken);
-            }
-            catch (ProductionStockConflictException exception)
-            {
-                throw new ManufacturingConflictException(exception.Message);
-            }
-            item.CompletedQuantity = actualQuantity;
-            item.ActualLaborHours = actualLaborHours;
-            item.ActualMaterialCost = decimal.Round(actualMaterialCost, 2, MidpointRounding.AwayFromZero);
-            item.ActualLaborCost = decimal.Round(actualLaborCost, 2, MidpointRounding.AwayFromZero);
-            item.ActualOverheadCost = decimal.Round(actualOverheadCost, 2, MidpointRounding.AwayFromZero);
-            item.TotalProductionCost = decimal.Round(actualMaterialCost + actualLaborCost + actualOverheadCost,
-                2, MidpointRounding.AwayFromZero);
-        }
-        var now = clock.UtcNow;
-        var actor = CurrentUserId();
-        database.WorkOrderStatusHistory.Add(new WorkOrderStatusHistory
-        {
-            Id = Guid.NewGuid(),
-            TenantId = item.TenantId,
-            CompanyId = item.CompanyId,
-            WorkOrderId = item.Id,
-            FromState = item.State,
-            ToState = state,
-            ChangedAtUtc = now,
-            ChangedBy = actor,
-            Notes = NormalizeOptional(request.Notes, 2000)
-        });
-        item.State = state;
-        item.UpdatedAtUtc = now;
-        item.UpdatedBy = actor;
-        item.ConcurrencyStamp = NewStamp();
-        await SaveAsync(cancellationToken);
-        var result = ToResponse(item);
-        await AuditAsync("manufacturing.work-order.state-changed", nameof(WorkOrder), item.Id, before, result, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return result;
     }
 
     public async Task<IReadOnlyList<WorkOrderStatusChangeResponse>> GetWorkOrderHistoryAsync(
@@ -464,42 +686,64 @@ public sealed class ManufacturingService(
     public async Task<QualityInspectionResponse> CreateInspectionAsync(
         Guid workOrderId, CreateQualityInspectionRequest request, CancellationToken cancellationToken)
     {
-        await using var transaction = await transactions.BeginAsync(database, cancellationToken);
-        var workOrder = await database.WorkOrders.SingleOrDefaultAsync(x => x.Id == workOrderId, cancellationToken)
-            ?? throw new KeyNotFoundException();
-        if (workOrder.State is not (WorkOrderState.InProgress or WorkOrderState.Completed))
-            throw new ManufacturingConflictException("Inspections can only be recorded for work orders in progress or completed.");
-        if (request.SampleQuantity <= 0)
-            throw new ManufacturingValidationException(new Dictionary<string, string[]>
-            { ["sampleQuantity"] = ["Sample quantity must be greater than zero."] });
-        if (!Enum.IsDefined(request.Decision))
-            throw new ManufacturingValidationException(new Dictionary<string, string[]>
-            { ["decision"] = ["A valid inspection decision is required."] });
-        var number = NormalizeNumber(request.Number, "QI");
-        if (await database.QualityInspections.AnyAsync(x => x.Number == number, cancellationToken))
-            throw new ManufacturingConflictException("An inspection with that number already exists.");
-        var now = clock.UtcNow;
-        var item = new QualityInspection
+        using var activity = ActivitySources.Manufacturing.StartActivity("manufacturing.quality_inspection.create", ActivityKind.Internal);
+        try
         {
-            Id = Guid.NewGuid(),
-            TenantId = workOrder.TenantId,
-            CompanyId = workOrder.CompanyId,
-            WorkOrderId = workOrder.Id,
-            Number = number,
-            SampleQuantity = request.SampleQuantity,
-            Decision = request.Decision,
-            InspectedAtUtc = request.InspectedAtUtc?.ToUniversalTime() ?? now,
-            Inspector = NormalizeOptional(request.Inspector, 200),
-            Notes = NormalizeOptional(request.Notes, 2000),
-            CreatedAtUtc = now,
-            CreatedBy = CurrentUserId()
-        };
-        database.QualityInspections.Add(item);
-        await SaveAsync(cancellationToken);
-        var result = ToResponse(item, workOrder.Number);
-        await AuditAsync("manufacturing.quality-inspection.created", nameof(QualityInspection), item.Id, null, result, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return result;
+            await using var transaction = await transactions.BeginAsync(database, cancellationToken);
+            var txDb = transaction.GetEnlistedContext<ManufacturingDbContext>();
+            var workOrder = await txDb.WorkOrders.SingleOrDefaultAsync(x => x.Id == workOrderId, cancellationToken)
+                ?? throw new KeyNotFoundException();
+            if (workOrder.State is not (WorkOrderState.InProgress or WorkOrderState.Completed))
+                throw new ManufacturingConflictException("Inspections can only be recorded for work orders in progress or completed.");
+            if (request.SampleQuantity <= 0)
+                throw new ManufacturingValidationException(new Dictionary<string, string[]>
+                { ["sampleQuantity"] = ["Sample quantity must be greater than zero."] });
+            if (!Enum.IsDefined(request.Decision))
+                throw new ManufacturingValidationException(new Dictionary<string, string[]>
+                { ["decision"] = ["A valid inspection decision is required."] });
+            var number = NormalizeNumber(request.Number, "QI");
+            if (await txDb.QualityInspections.AnyAsync(x => x.Number == number, cancellationToken))
+                throw new ManufacturingConflictException("An inspection with that number already exists.");
+            var now = clock.UtcNow;
+            var item = new QualityInspection
+            {
+                Id = Guid.NewGuid(),
+                TenantId = workOrder.TenantId,
+                CompanyId = workOrder.CompanyId,
+                WorkOrderId = workOrder.Id,
+                Number = number,
+                SampleQuantity = request.SampleQuantity,
+                Decision = request.Decision,
+                InspectedAtUtc = request.InspectedAtUtc?.ToUniversalTime() ?? now,
+                Inspector = NormalizeOptional(request.Inspector, 200),
+                Notes = NormalizeOptional(request.Notes, 2000),
+                CreatedAtUtc = now,
+                CreatedBy = CurrentUserId()
+            };
+            txDb.QualityInspections.Add(item);
+            await SaveAsync(txDb, cancellationToken);
+            var result = ToResponse(item, workOrder.Number);
+            await AuditAsync("manufacturing.quality-inspection.created", nameof(QualityInspection), item.Id, null, result, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            activity?.SetTag("erp.tenant_id", workOrder.TenantId.ToString());
+            activity?.SetTag("erp.company_id", workOrder.CompanyId.ToString());
+            activity?.SetTag("erp.work_order_id", workOrder.Id.ToString());
+            activity?.SetTag("erp.inspection_id", item.Id.ToString());
+            activity?.SetTag("erp.decision", request.Decision.ToString());
+            activity?.SetTag("erp.sample_quantity", request.SampleQuantity);
+
+            ManufacturingLog.QualityInspectionCreated(logger, item.Id, workOrder.Id, request.Decision.ToString(), request.SampleQuantity);
+            ManufacturingMetrics.QualityInspectionsCreated.Add(1);
+            ManufacturingMetrics.QualityInspectionSampleQuantity.Record((double)request.SampleQuantity);
+
+            return result;
+        }
+        catch (Exception ex)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
+        }
     }
 
     private async Task<IReadOnlyDictionary<Guid, ProductReference>> ValidateBillOfMaterialAsync(
@@ -553,7 +797,11 @@ public sealed class ManufacturingService(
                 .Sum(x => x.PlannedLaborHours / (x.PlannedEndDate!.Value.DayNumber - x.PlannedStartDate!.Value.DayNumber + 1));
             var candidateDailyHours = candidate.PlannedLaborHours / (end.DayNumber - start.DayNumber + 1);
             if (used + candidateDailyHours > dailyLimit)
-                throw new ManufacturingConflictException($"Production capacity would exceed {dailyLimit:0.##} labor hours on {day:yyyy-MM-dd}.");
+            {
+                var reason = $"Production capacity would exceed {dailyLimit:0.##} labor hours on {day:yyyy-MM-dd}.";
+                ManufacturingLog.WorkOrderCapacityCheckFailed(logger, candidate.Id, reason);
+                throw new ManufacturingConflictException(reason);
+            }
         }
     }
 
@@ -601,9 +849,9 @@ public sealed class ManufacturingService(
 
     private static string NewStamp() => Guid.NewGuid().ToString("N");
 
-    private async Task SaveAsync(CancellationToken cancellationToken)
+    private static async Task SaveAsync(ManufacturingDbContext txDb, CancellationToken cancellationToken)
     {
-        try { await database.SaveChangesAsync(cancellationToken); }
+        try { await txDb.SaveChangesAsync(cancellationToken); }
         catch (DbUpdateConcurrencyException) { throw new ManufacturingConcurrencyException(); }
     }
 

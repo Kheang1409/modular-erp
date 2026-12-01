@@ -67,8 +67,8 @@ internal static class ManufacturingEndpoints
     }
 
     private static Task<IResult> SearchBillsOfMaterial(
-        [FromServices] IManufacturingService service, string? search, BillOfMaterialState? state, CancellationToken cancellationToken) =>
-        Execute(() => service.SearchBillOfMaterialsAsync(search, state, cancellationToken));
+        [FromServices] IManufacturingService service, [AsParameters] BillOfMaterialQuery query, CancellationToken cancellationToken) =>
+        Execute(() => service.SearchBillOfMaterialsAsync(query, cancellationToken));
 
     private static Task<IResult> GetProductionCapacity([FromServices] IManufacturingService service,
         CancellationToken token) => Execute(() => service.GetProductionCapacityAsync(token));
@@ -98,8 +98,8 @@ internal static class ManufacturingEndpoints
         Execute(() => service.SetBillOfMaterialStateAsync(id, BillOfMaterialState.Retired, request.ConcurrencyStamp, cancellationToken));
 
     private static Task<IResult> SearchWorkOrders(
-        [FromServices] IManufacturingService service, WorkOrderState? state, CancellationToken cancellationToken) =>
-        Execute(() => service.SearchWorkOrdersAsync(state, cancellationToken));
+        [FromServices] IManufacturingService service, [AsParameters] WorkOrderQuery query, CancellationToken cancellationToken) =>
+        Execute(() => service.SearchWorkOrdersAsync(query, cancellationToken));
 
     private static async Task<IResult> GetWorkOrder(
         Guid id, [FromServices] IManufacturingService service, CancellationToken cancellationToken) =>

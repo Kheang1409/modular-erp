@@ -1,5 +1,6 @@
 @page "/manufacturing"
 @attribute [Authorize(Policy = ManufacturingPermissions.Read)]
+@using Erp.Modules.Manufacturing.Contracts
 @inject HttpClient Http
 
 <PageTitle>Manufacturing</PageTitle>
@@ -22,7 +23,7 @@
             <section class="module-panel" aria-labelledby="production-heading">
                 <div class="section-heading"><div><p class="eyebrow">Live schedule</p><h2 id="production-heading">Production orders</h2><p class="muted">Orders currently reserving capacity or component stock.</p></div><a class="text-link" href="/manufacturing/work-orders">All work orders</a></div>
                 @if (ActiveOrders.Count == 0) { <div class="empty-state compact-empty"><h3>Nothing in the schedule</h3><p>Release a work order to reserve capacity and components.</p><AuthorizeView Policy="@ManufacturingPermissions.WorkOrderManage"><a class="button button-secondary" href="/manufacturing/work-orders">Open work orders</a></AuthorizeView></div> }
-                else { <div class="table-scroll"><table class="data-table"><thead><tr><th>Order</th><th>Product</th><th>Planned window</th><th>Quantity</th><th>Status</th></tr></thead><tbody>@foreach (var order in ActiveOrders.Take(8)) { <tr @key="order.Id"><td><a class="manufacturing-order-link" href="/manufacturing/work-orders">@order.Number</a><small class="table-subtitle">@order.BillOfMaterialNumber · Rev @order.BillOfMaterialRevision</small></td><td>@order.ProductSku — @order.ProductName</td><td>@(order.PlannedStartDate?.ToString("MMM d") ?? "Not scheduled") – @(order.PlannedEndDate?.ToString("MMM d") ?? "—")</td><td>@order.PlannedQuantity.ToString("N2") @order.UnitCode</td><td><span class="status-badge @(order.State == WorkOrderState.InProgress ? "is-success" : "is-neutral")">@order.State</span></td></tr> }</tbody></table></div> }
+                else { <div class="table-scroll"><table class="data-table"><thead><tr><th>Order</th><th>Product</th><th>Planned window</th><th>Quantity</th><th>Status</th></tr></thead><tbody>@foreach (var order in ActiveOrders.Take(8)) { <tr @key="order.Id"><td><a class="manufacturing-order-link" href="/manufacturing/work-orders/@order.Id">@order.Number</a><small class="table-subtitle">@order.BillOfMaterialNumber · Rev @order.BillOfMaterialRevision</small></td><td>@order.ProductSku — @order.ProductName</td><td>@(order.PlannedStartDate?.ToString("MMM d") ?? "Not scheduled") – @(order.PlannedEndDate?.ToString("MMM d") ?? "—")</td><td>@order.PlannedQuantity.ToString("N2") @order.UnitCode</td><td><span class="status-badge @(order.State == WorkOrderState.InProgress ? "is-success" : "is-neutral")">@order.State</span></td></tr> }</tbody></table></div> }
             </section>
             <aside class="manufacturing-shortcuts">
                 <section class="module-panel"><p class="eyebrow">Plan</p><h2>Production setup</h2><p class="muted">Maintain the recipes, schedule and daily labor limit used when work is released.</p><a class="quick-action" href="/manufacturing/bills"><span class="quick-action-icon">≡</span> Bills of materials <span class="link-arrow" aria-hidden="true">→</span></a><a class="quick-action" href="/manufacturing/capacity"><span class="quick-action-icon">◷</span> Capacity policy <span class="link-arrow" aria-hidden="true">→</span></a></section>
@@ -44,11 +45,13 @@
     protected override async Task OnInitializedAsync()
     {
         try {
-            var billsTask = Http.GetFromJsonAsync<List<BillOfMaterialResponse>>("api/v1/manufacturing/bills-of-material");
-            var ordersTask = Http.GetFromJsonAsync<List<WorkOrderResponse>>("api/v1/manufacturing/work-orders");
+            var billsTask = Http.GetFromJsonAsync<BillOfMaterialPage>("api/v1/manufacturing/bills-of-material?pageSize=200");
+            var ordersTask = Http.GetFromJsonAsync<WorkOrderPage>("api/v1/manufacturing/work-orders?pageSize=200");
             var capacityTask = Http.GetFromJsonAsync<ProductionCapacityDto>("api/v1/manufacturing/capacity");
             await Task.WhenAll(billsTask!, ordersTask!, capacityTask!);
-            _bills = billsTask.Result ?? []; _orders = ordersTask.Result ?? []; _capacity = capacityTask.Result;
+            _bills = billsTask.Result?.Items ?? [];
+            _orders = ordersTask.Result?.Items ?? [];
+            _capacity = capacityTask.Result;
         }
         catch (HttpRequestException) { _error = "Manufacturing information could not be loaded. Check your company access and refresh."; }
         finally { _loading = false; }

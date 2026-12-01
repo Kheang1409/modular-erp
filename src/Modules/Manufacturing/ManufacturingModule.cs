@@ -25,9 +25,19 @@ public sealed class ManufacturingModule : IErpModule
 
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration)
     {
-        services.AddDbContext<ManufacturingDbContext>((provider, options) => options.UseNpgsql(
-            provider.GetRequiredService<IRelationalDatabaseSession>().Connection,
-            postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "manufacturing")));
+        var connectionString = configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
+
+        services.AddDbContextPool<ManufacturingDbContext>((provider, options) =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "manufacturing"));
+            options.EnableSensitiveDataLogging(false);
+        });
+        services.AddPooledDbContextFactory<ManufacturingDbContext>(options =>
+        {
+            options.UseNpgsql(connectionString, postgres => postgres.MigrationsHistoryTable("__EFMigrationsHistory", "manufacturing"));
+            options.EnableSensitiveDataLogging(false);
+        });
         services.AddHttpContextAccessor();
         services.AddScoped<IManufacturingService, ManufacturingService>();
         services.AddScoped<IModuleDatabaseInitializer, ManufacturingDatabaseInitializer>();

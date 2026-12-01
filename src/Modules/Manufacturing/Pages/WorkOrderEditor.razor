@@ -1,0 +1,68 @@
+@using System.ComponentModel.DataAnnotations
+@using Erp.Modules.Manufacturing.Contracts
+@using Erp.Modules.Inventory.Contracts
+@inject HttpClient Http
+
+<EditForm Model="Model" OnValidSubmit="Submit" FormName="@FormName">
+    <DataAnnotationsValidator />
+    <ValidationSummary />
+    <div class="form-grid">
+        <label>Number <InputText @bind-Value="Model.Number" placeholder="Auto-generated if empty" /></label>
+        <label>Bill of materials
+            <InputSelect @bind-Value="Model.BillOfMaterialId">
+                <option value="@Guid.Empty">Select BOM…</option>
+                @foreach (var b in _boms)
+                {
+                    <option value="@b.Id">@b.Number — @b.ProductSku (@b.Revision)</option>
+                }
+            </InputSelect>
+        </label>
+        <label>Planned quantity <InputNumber @bind-Value="Model.PlannedQuantity" step="0.0001" /></label>
+        <label>Planned start date <InputDate @bind-Value="Model.PlannedStartDate" /></label>
+        <label>Planned end date <InputDate @bind-Value="Model.PlannedEndDate" /></label>
+        <label>Production location
+            <InputSelect @bind-Value="Model.InventoryLocationId">
+                <option value="@Guid.Empty">Select location…</option>
+                @foreach (var l in _locations.Where(x => x.Type == LocationType.Internal && x.IsActive))
+                {
+                    <option value="@l.Id">@l.Code — @l.Name</option>
+                }
+            </InputSelect>
+        </label>
+        <label>Planned labor hours <InputNumber @bind-Value="Model.PlannedLaborHours" step="0.01" /></label>
+        <label>Cost currency (ISO-3) <InputText @bind-Value="Model.CostCurrencyCode" /></label>
+        <label class="wide">Notes <InputTextArea @bind-Value="Model.Notes" /></label>
+    </div>
+
+    <div class="form-actions">
+        <button type="submit" disabled="@Busy">@(Busy ? "Saving…" : "Save work order")</button>
+        @if (Error is not null)
+        {
+            <p role="alert">@Error</p>
+        }
+    </div>
+</EditForm>
+
+@code {
+    [Parameter, EditorRequired] public WorkOrderForm Model { get; set; } = new();
+    [Parameter] public EventCallback OnSubmit { get; set; }
+    [Parameter] public bool Busy { get; set; }
+    [Parameter] public string? Error { get; set; }
+    [Parameter] public string FormName { get; set; } = "work-order";
+
+    private List<BillOfMaterialOption> _boms = [];
+    private List<LocationDto> _locations = [];
+
+    protected override async Task OnInitializedAsync()
+    {
+        var bomPage = await Http.GetFromJsonAsync<BillOfMaterialPage>("api/v1/manufacturing/bills-of-material?state=Active&pageSize=200");
+        _boms = bomPage?.Items.Select(x => new BillOfMaterialOption(x.Id, x.Number, x.ProductSku, x.Revision)).ToList() ?? [];
+
+        _locations.AddRange(await Http.GetFromJsonAsync<List<LocationDto>>("api/v1/inventory/locations") ?? []);
+    }
+
+    private Task Submit() => OnSubmit.InvokeAsync();
+
+    private sealed record BillOfMaterialPage(int Page, int PageSize, int Total, IReadOnlyList<BillOfMaterialOption> Items);
+    private sealed record BillOfMaterialOption(Guid Id, string Number, string ProductSku, string Revision);
+}
