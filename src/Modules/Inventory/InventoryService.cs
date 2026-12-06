@@ -424,19 +424,27 @@ public sealed class InventoryService(InventoryDbContext db, ITenantContext tenan
     {
         const string sql = """
             SELECT
-                COALESCE(SUM(CASE WHEN sm."DestinationLocationId" = @locationId THEN sm."Quantity" END), 0) AS inbound,
-                COALESCE(SUM(CASE WHEN sm."SourceLocationId" = @locationId THEN sm."Quantity" END), 0) AS outbound,
-                COALESCE(SUM(CASE WHEN r."State" = 'Active' THEN r."Quantity" - r."ConsumedQuantity" END), 0) AS reserved
-            FROM "inventory"."stock_moves" sm
-            FULL JOIN "inventory"."reservations" r
-                ON r."ProductId" = sm."ProductId" AND r."LocationId" = sm."DestinationLocationId"
-            WHERE sm."ProductId" = @productId
-              AND sm."State" = 'Completed'
-              AND (sm."DestinationLocationId" = @locationId OR sm."SourceLocationId" = @locationId)
-              AND (r."ProductId" IS NULL OR (r."ProductId" = @productId AND r."LocationId" = @locationId AND r."State" = 'Active'))
-              AND sm."TenantId" = @tenantId
-              AND sm."CompanyId" = @companyId
-              AND (r."TenantId" IS NULL OR (r."TenantId" = @tenantId AND r."CompanyId" = @companyId));
+                (SELECT COALESCE(SUM(CASE WHEN sm."DestinationLocationId" = @locationId THEN sm."Quantity" END), 0)
+                 FROM "inventory"."stock_moves" sm
+                 WHERE sm."ProductId" = @productId
+                   AND sm."State" = 'Completed'
+                   AND (sm."DestinationLocationId" = @locationId OR sm."SourceLocationId" = @locationId)
+                   AND sm."TenantId" = @tenantId
+                   AND sm."CompanyId" = @companyId) AS "Inbound",
+                (SELECT COALESCE(SUM(CASE WHEN sm."SourceLocationId" = @locationId THEN sm."Quantity" END), 0)
+                 FROM "inventory"."stock_moves" sm
+                 WHERE sm."ProductId" = @productId
+                   AND sm."State" = 'Completed'
+                   AND (sm."DestinationLocationId" = @locationId OR sm."SourceLocationId" = @locationId)
+                   AND sm."TenantId" = @tenantId
+                   AND sm."CompanyId" = @companyId) AS "Outbound",
+                (SELECT COALESCE(SUM(r."Quantity" - r."ConsumedQuantity"), 0)
+                 FROM "inventory"."reservations" r
+                 WHERE r."ProductId" = @productId
+                   AND r."LocationId" = @locationId
+                   AND r."State" = 'Active'
+                   AND r."TenantId" = @tenantId
+                   AND r."CompanyId" = @companyId) AS "Reserved"
             """;
 
         var tenantId = Tenant();
@@ -494,25 +502,23 @@ public sealed class InventoryService(InventoryDbContext db, ITenantContext tenan
 
         var whereSql = string.Join(" AND ", whereClauses);
 
-        // Build ORDER BY clause
+        // Build ORDER BY clause - use column names from the final query result (balance_with_warehouse_totals)
         var sortColumn = q.Sort.ToLowerInvariant() switch
         {
-            "sku" => @"sm.""ProductSku""",
-            "location" => @"l.""Code""",
-            "warehouse" => @"w.""Code""",
-            "available" => "available",
+            "sku" => "\"ProductSku\"",
+            "location" => "\"LocationCode\"",
+            "warehouse" => "\"WarehouseCode\"",
+            "available" => "\"Available\"",
             _ => throw Error("sort", "Sort must be sku, location, warehouse, or available.")
         };
         var sortDirection = q.Descending ? "DESC" : "ASC";
-        var orderBySql = sortColumn == "available"
-            ? $"available {sortDirection}, sm.\"ProductSku\" {sortDirection}"
-            : $"{sortColumn} {sortDirection}, sm.\"ProductSku\" {sortDirection}";
+        var orderBySql = $"\"{sortColumn.Trim('"')}\" {sortDirection}, \"ProductSku\" {sortDirection}";
 
-        // Search filter
+        // Search filter - use column names from the final query result
         if (!string.IsNullOrWhiteSpace(q.Search))
         {
             var searchParam = $"%{q.Search.Trim()}%";
-            whereClauses.Add($@"(sm.""ProductSku"" ILIKE @search OR l.""Code"" ILIKE @search OR l.""Name"" ILIKE @search OR w.""Code"" ILIKE @search OR w.""Name"" ILIKE @search)");
+            whereClauses.Add($@"(""ProductSku"" ILIKE @search OR ""LocationCode"" ILIKE @search OR ""LocationName"" ILIKE @search OR ""WarehouseCode"" ILIKE @search OR ""WarehouseName"" ILIKE @search)");
             parameters.Add(new("search", searchParam));
         }
 
