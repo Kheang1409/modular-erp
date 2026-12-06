@@ -16,6 +16,8 @@ public sealed class ReportingPostgresTests
 
         await using (postgres)
         {
+            await IntegrationContainers.EnsurePgTrgmAsync(postgres);
+
             var tenantId = Guid.NewGuid();
             var companyId = Guid.NewGuid();
             var tenant = new Tenant(tenantId);
