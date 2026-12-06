@@ -229,7 +229,9 @@ public sealed class BootstrapPostgresTests
     }
 
     private static PlatformDbContext CreateDatabase(string connectionString) => new(
-        new DbContextOptionsBuilder<PlatformDbContext>().UseNpgsql(connectionString).Options);
+        new DbContextOptionsBuilder<PlatformDbContext>()
+            .UseNpgsql(connectionString, npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "platform"))
+            .Options);
 
     private static async Task AssertAdministratorPasswordAsync(WebApplication app, string password, string? rejectedPassword = null)
     {
