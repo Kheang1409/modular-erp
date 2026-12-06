@@ -9,6 +9,7 @@ using Erp.Abstractions.Files;
 using Erp.Abstractions.Jobs;
 using Erp.Abstractions.Events;
 using Erp.Abstractions.Operations;
+using Erp.Abstractions.Persistence;
 using Erp.Infrastructure.Auditing;
 using Erp.Infrastructure.Persistence;
 using Erp.Infrastructure.Security;
@@ -27,6 +28,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Erp.IntegrationTests;
@@ -53,37 +55,47 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         var userA = Guid.NewGuid();
         var userB = Guid.NewGuid();
 
-        // Create tenants and companies using the fixture's service provider
-        using var seedScope = _fixture.CreateScope();
-        var seedDb = _fixture.GetRequiredService<PlatformDbContext>(seedScope);
+        // Create a test session with shared connection for the entire test
+        await using var session = await _fixture.CreateTestSession();
 
-        seedDb.Tenants.AddRange(
+        // Create tenants using system scope (no tenant validation needed for Tenant entity)
+        using var tenantSeedScope = _fixture.CreateSystemScope(session);
+        var tenantSeedDb = tenantSeedScope.GetRequiredService<PlatformDbContext>();
+        tenantSeedDb.Tenants.AddRange(
             new Tenant { Id = tenantA.Value, Name = "Tenant A", Slug = "tenant-a", TimeZoneId = "UTC", IsActive = true, CreatedAtUtc = DateTimeOffset.UtcNow },
             new Tenant { Id = tenantB.Value, Name = "Tenant B", Slug = "tenant-b", TimeZoneId = "UTC", IsActive = true, CreatedAtUtc = DateTimeOffset.UtcNow });
+        await tenantSeedDb.SaveChangesAsync(CancellationToken.None);
+
+        // Create companyA and related data in tenantA scope
+        using var companyAScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var companyADb = companyAScope.GetRequiredService<PlatformDbContext>();
         var companyA = CompanyFor(tenantA.Value, "A");
-        var tenantBCompany = CompanyFor(tenantB.Value, "B");
         companyA.Id = companyAId.Value;
+        companyADb.Companies.Add(companyA);
+        companyADb.Users.Add(UserFor(userA, "a@example.test"));
+        companyADb.UserCompanyMemberships.Add(MembershipFor(userA, tenantA.Value, companyA.Id));
+        companyADb.Roles.Add(RoleFor(roleA, tenantA.Value, "Manager A", isSystem: true));
+        companyADb.RolePermissions.Add(new RolePermissionAssignment { TenantId = tenantA.Value, RoleId = roleA, Permission = "sample.read" });
+        companyADb.AuditLogs.Add(AuditFor(tenantA.Value, "tenant-a-event"));
+        companyADb.UserRoles.Add(new IdentityUserRole<Guid> { UserId = userA, RoleId = roleA });
+        await companyADb.SaveChangesAsync(CancellationToken.None);
+
+        // Create companyB and related data in tenantB scope
+        using var companyBScope = _fixture.CreateIsolatedScope(session, tenantB, companyBId);
+        var companyBDb = companyBScope.GetRequiredService<PlatformDbContext>();
+        var tenantBCompany = CompanyFor(tenantB.Value, "B");
         tenantBCompany.Id = companyBId.Value;
-        seedDb.Companies.AddRange(companyA, tenantBCompany);
-        seedDb.Users.AddRange(UserFor(userA, "a@example.test"), UserFor(userB, "b@example.test"));
-        seedDb.UserCompanyMemberships.AddRange(
-            MembershipFor(userA, tenantA.Value, companyA.Id),
-            MembershipFor(userB, tenantB.Value, tenantBCompany.Id));
-        seedDb.Roles.AddRange(
-            RoleFor(roleA, tenantA.Value, "Manager A", isSystem: true),
-            RoleFor(roleB, tenantB.Value, "Manager B"));
-        seedDb.RolePermissions.AddRange(
-            new RolePermissionAssignment { TenantId = tenantA.Value, RoleId = roleA, Permission = "sample.read" },
-            new RolePermissionAssignment { TenantId = tenantB.Value, RoleId = roleB, Permission = "sample.read" });
-        seedDb.AuditLogs.AddRange(
-            AuditFor(tenantA.Value, "tenant-a-event"),
-            AuditFor(tenantB.Value, "tenant-b-event"));
-        seedDb.UserRoles.Add(new IdentityUserRole<Guid> { UserId = userA, RoleId = roleA });
-        await seedDb.SaveChangesAsync(CancellationToken.None);
+        companyBDb.Companies.Add(tenantBCompany);
+        companyBDb.Users.Add(UserFor(userB, "b@example.test"));
+        companyBDb.UserCompanyMemberships.Add(MembershipFor(userB, tenantB.Value, tenantBCompany.Id));
+        companyBDb.Roles.Add(RoleFor(roleB, tenantB.Value, "Manager B"));
+        companyBDb.RolePermissions.Add(new RolePermissionAssignment { TenantId = tenantB.Value, RoleId = roleB, Permission = "sample.read" });
+        companyBDb.AuditLogs.Add(AuditFor(tenantB.Value, "tenant-b-event"));
+        await companyBDb.SaveChangesAsync(CancellationToken.None);
 
         // Test tenant isolation - tenantA can see its data
-        using var tenantAScope = _fixture.CreateScope(tenantA, companyAId);
-        var tenantADb = _fixture.GetRequiredService<PlatformDbContext>(tenantAScope);
+        using var tenantAScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var tenantADb = tenantAScope.GetRequiredService<PlatformDbContext>();
         Assert.Equal("A", await tenantADb.Companies.Select(x => x.Code).SingleAsync(CancellationToken.None));
         Assert.Equal("Manager A", await tenantADb.Roles.Select(x => x.Name).SingleAsync(CancellationToken.None));
         Assert.Equal(roleA, await tenantADb.RolePermissions.Select(x => x.RoleId).SingleAsync(CancellationToken.None));
@@ -96,8 +108,8 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         Assert.Contains("Cross-tenant", exception.Message, StringComparison.Ordinal);
 
         // System context (no tenant filter) can create invalid branch
-        using var systemScope = _fixture.CreateScope();
-        var systemDb = _fixture.GetRequiredService<PlatformDbContext>(systemScope);
+        using var systemScope = _fixture.CreateSystemScope(session);
+        var systemDb = systemScope.GetRequiredService<PlatformDbContext>();
         var companyB = await systemDb.Companies.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantB.Value);
         systemDb.Branches.Add(new Branch
         {
@@ -112,8 +124,8 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         await Assert.ThrowsAsync<DbUpdateException>(() => systemDb.SaveChangesAsync(CancellationToken.None));
 
         // Cross-tenant role modification should fail
-        using var tenantARoleScope = _fixture.CreateScope(tenantA, companyAId);
-        var tenantARoleDb = _fixture.GetRequiredService<PlatformDbContext>(tenantARoleScope);
+        using var tenantARoleScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var tenantARoleDb = tenantARoleScope.GetRequiredService<PlatformDbContext>();
         var foreignRole = await tenantARoleDb.Roles.IgnoreQueryFilters().SingleAsync(x => x.Id == roleB);
         foreignRole.Name = "Tampered role";
         var roleException = await Assert.ThrowsAsync<InvalidOperationException>(
@@ -121,8 +133,8 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         Assert.Contains("Cross-tenant", roleException.Message, StringComparison.Ordinal);
 
         // Audit log append-only test
-        using var auditScope = _fixture.CreateScope(tenantA, companyAId);
-        var auditDb = _fixture.GetRequiredService<PlatformDbContext>(auditScope);
+        using var auditScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var auditDb = auditScope.GetRequiredService<PlatformDbContext>();
         var auditEntry = await auditDb.AuditLogs.SingleAsync(CancellationToken.None);
         auditEntry.Action = "tampered";
         var auditException = await Assert.ThrowsAsync<InvalidOperationException>(
@@ -130,8 +142,8 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         Assert.Contains("append-only", auditException.Message, StringComparison.Ordinal);
 
         // Test role and organization administration services
-        using var roleServiceScope = _fixture.CreateScope(tenantA, companyAId);
-        var roleServiceDb = _fixture.GetRequiredService<PlatformDbContext>(roleServiceScope);
+        using var roleServiceScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var roleServiceDb = roleServiceScope.GetRequiredService<PlatformDbContext>();
         var requestContext = new DefaultHttpContext { TraceIdentifier = "audit-test-correlation" };
         requestContext.User = new ClaimsPrincipal(new ClaimsIdentity(
             [new Claim(ClaimTypes.NameIdentifier, userA.ToString())], "test"));
@@ -175,8 +187,8 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
 
         var restrictedUserId = Guid.NewGuid();
         var restrictedCompany = CompanyFor(tenantA.Value, "A-RESTRICTED");
-        using var restrictedSetupScope = _fixture.CreateScope();
-        var restrictedSetupDb = _fixture.GetRequiredService<PlatformDbContext>(restrictedSetupScope);
+        using var restrictedSetupScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var restrictedSetupDb = restrictedSetupScope.GetRequiredService<PlatformDbContext>();
         restrictedSetupDb.Users.Add(UserFor(restrictedUserId, "restricted@example.test"));
         restrictedSetupDb.Companies.Add(restrictedCompany);
         restrictedSetupDb.UserCompanyMemberships.Add(MembershipFor(restrictedUserId, tenantA.Value, restrictedCompany.Id));
@@ -227,16 +239,16 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
             StandaloneTestFixture.CreateCompanyContext(new CompanyId(secondCompany.Id))).GetAsync(new UserId(userA), CancellationToken.None));
 
         // Identity and claims test
-        using var identityScope = _fixture.CreateScope();
-        var identityDb = _fixture.GetRequiredService<PlatformDbContext>(identityScope);
-        var userManager = _fixture.GetRequiredService<UserManager<ApplicationUser>>(identityScope);
+        using var identityScope = _fixture.CreateIsolatedScope(session);
+        var identityDb = identityScope.GetRequiredService<PlatformDbContext>();
+        var userManager = identityScope.GetRequiredService<UserManager<ApplicationUser>>();
         var claimsFactory = new ErpUserClaimsPrincipalFactory(userManager, Options.Create(new IdentityOptions()),
             identityDb,
             new HttpContextAccessor { HttpContext = requestContext });
         var user = (await userManager.FindByIdAsync(userA.ToString()))!;
         var principal = await claimsFactory.CreateAsync(user);
-        Assert.Equal(companyAId.ToString(), principal.FindFirstValue("company_id"));
-        Assert.Equal(tenantA.ToString(), principal.FindFirstValue("tenant_id"));
+        Assert.Equal(companyAId.Value.ToString(), principal.FindFirstValue("company_id"));
+        Assert.Equal(tenantA.Value.ToString(), principal.FindFirstValue("tenant_id"));
         Assert.True(principal.HasClaim("permission", "sample.read"));
 
         await organizationService.UpdateCompanyAsync(secondCompany.Id,
@@ -244,15 +256,15 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
             CancellationToken.None);
         requestContext.User = new ClaimsPrincipal(new ClaimsIdentity([
             new Claim(ClaimTypes.NameIdentifier, userA.ToString()),
-            new Claim("tenant_id", tenantA.ToString()),
-            new Claim("company_id", companyAId.ToString())], "test"));
+            new Claim("tenant_id", tenantA.Value.ToString()),
+            new Claim("company_id", companyAId.Value.ToString())], "test"));
         principal = await claimsFactory.CreateAsync(user);
-        Assert.Equal(companyAId.ToString(), principal.FindFirstValue("company_id"));
+        Assert.Equal(companyAId.Value.ToString(), principal.FindFirstValue("company_id"));
         var anotherUserContext = new DefaultHttpContext
         {
             User = new ClaimsPrincipal(new ClaimsIdentity([
                 new Claim(ClaimTypes.NameIdentifier, userB.ToString()),
-                new Claim("company_id", companyAId.ToString())], "test"))
+                new Claim("company_id", companyAId.Value.ToString())], "test"))
         };
         var anotherFactory = new ErpUserClaimsPrincipalFactory(userManager, Options.Create(new IdentityOptions()),
             identityDb,
@@ -286,12 +298,13 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         Assert.Equal(companyAId.Value, Assert.Single(authenticationEntries.Items,
             x => x.Action == "authentication.logout" && x.UserId == userA).CompanyId);
 
-        // Sequence test
+        // Sequence test - each parallel task needs its own session/connection
         var sequenceRequest = new SequenceRequest("sales.order", "SO-{yyyy}-", 6, new DateOnly(2026, 9, 13));
         var allocations = await Task.WhenAll(Enumerable.Range(0, 20).Select(async _ =>
         {
-            using var sequenceScope = _fixture.CreateScope(tenantA, companyAId);
-            var sequenceDb = _fixture.GetRequiredService<PlatformDbContext>(sequenceScope);
+            await using var sequenceSession = await _fixture.CreateTestSession();
+            using var sequenceScope = _fixture.CreateIsolatedScope(sequenceSession, tenantA, companyAId);
+            var sequenceDb = sequenceScope.GetRequiredService<PlatformDbContext>();
             var service = new PostgresSequenceService(
                 sequenceDb,
                 StandaloneTestFixture.CreateTenantContext(tenantA),
@@ -303,8 +316,8 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         Assert.Contains("SO-2026-000020", allocations);
 
         // Tenant B sequence isolation
-        using var tenantBSequenceScope = _fixture.CreateScope(tenantB, companyBId);
-        var tenantBSequenceDb = _fixture.GetRequiredService<PlatformDbContext>(tenantBSequenceScope);
+        using var tenantBSequenceScope = _fixture.CreateIsolatedScope(session, tenantB, companyBId);
+        var tenantBSequenceDb = tenantBSequenceScope.GetRequiredService<PlatformDbContext>();
         var tenantBSequence = new PostgresSequenceService(
             tenantBSequenceDb,
             StandaloneTestFixture.CreateTenantContext(tenantB),
@@ -312,15 +325,15 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         Assert.Equal("SO-2026-000001", await tenantBSequence.NextAsync(sequenceRequest, CancellationToken.None));
 
         // Currency test
-        using var currencyScope = _fixture.CreateScope(tenantA, companyAId);
-        var currencyDb = _fixture.GetRequiredService<PlatformDbContext>(currencyScope);
+        using var currencyScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var currencyDb = currencyScope.GetRequiredService<PlatformDbContext>();
         var currencyAudit = new AuditLogService(
             currencyDb, tenantContext, companyContext,
             new HttpContextAccessor { HttpContext = requestContext },
             new FixedClock(new DateTimeOffset(2026, 9, 13, 12, 2, 0, TimeSpan.Zero)));
         var currencyService = new CurrencyConfigurationService(
             currencyDb, tenantContext, companyContext, currencyAudit,
-            _fixture.CreateBusinessTransactionCoordinator());
+            currencyScope.GetRequiredService<IBusinessTransactionCoordinator>());
         var usd = await currencyService.ConfigureAsync(
             new ConfigureCurrencyRequest("usd", "US Dollar", "$", 2, true), CancellationToken.None);
         var khr = await currencyService.ConfigureAsync(
@@ -338,13 +351,13 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
             new AddExchangeRateRequest("USD", "KHR", 4200m, new DateOnly(2026, 9, 13)), CancellationToken.None));
 
         // Currency isolation test
-        using var isolatedCurrencyScope = _fixture.CreateScope(tenantB, companyBId);
-        var isolatedCurrencyDb = _fixture.GetRequiredService<PlatformDbContext>(isolatedCurrencyScope);
+        using var isolatedCurrencyScope = _fixture.CreateIsolatedScope(session, tenantB, companyBId);
+        var isolatedCurrencyDb = isolatedCurrencyScope.GetRequiredService<PlatformDbContext>();
         var isolatedCurrencyService = new CurrencyConfigurationService(
             isolatedCurrencyDb, StandaloneTestFixture.CreateTenantContext(tenantB), StandaloneTestFixture.CreateCompanyContext(companyBId),
             new AuditLogService(isolatedCurrencyDb, StandaloneTestFixture.CreateTenantContext(tenantB), StandaloneTestFixture.CreateCompanyContext(companyBId),
                 new HttpContextAccessor(), new FixedClock(DateTimeOffset.UtcNow)),
-            _fixture.CreateBusinessTransactionCoordinator());
+            isolatedCurrencyScope.GetRequiredService<IBusinessTransactionCoordinator>());
         Assert.Empty((await isolatedCurrencyService.GetAsync(CancellationToken.None)).Currencies);
         Assert.Equal("USD", (await isolatedCurrencyService.GetAsync(CancellationToken.None)).BaseCurrencyCode);
 
@@ -353,8 +366,8 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         try
         {
             var localStorage = new LocalFileStorage(storageRoot);
-            using var attachmentScope = _fixture.CreateScope(tenantA, companyAId);
-            var attachmentDb = _fixture.GetRequiredService<PlatformDbContext>(attachmentScope);
+            using var attachmentScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+            var attachmentDb = attachmentScope.GetRequiredService<PlatformDbContext>();
             var attachmentAudit = new AuditLogService(
                 attachmentDb, tenantContext, companyContext,
                 new HttpContextAccessor { HttpContext = requestContext },
@@ -377,8 +390,8 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
             Assert.Equal(bytes, downloaded.ToArray());
 
             // Tenant B attachment isolation
-            using var tenantBAttachmentScope = _fixture.CreateScope(tenantB, companyBId);
-            var tenantBAttachmentDb = _fixture.GetRequiredService<PlatformDbContext>(tenantBAttachmentScope);
+            using var tenantBAttachmentScope = _fixture.CreateIsolatedScope(session, tenantB, companyBId);
+            var tenantBAttachmentDb = tenantBAttachmentScope.GetRequiredService<PlatformDbContext>();
             var tenantBAttachmentService = new AttachmentService(
                 tenantBAttachmentDb, StandaloneTestFixture.CreateTenantContext(tenantB), StandaloneTestFixture.CreateCompanyContext(companyBId),
                 new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = requestContext.User } },
@@ -393,7 +406,7 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
             if (Directory.Exists(storageRoot)) Directory.Delete(storageRoot, recursive: true);
         }
 
-        // Background job test
+        // Background job test (use shared provider for compatibility with worker)
         var jobRegistry = new BackgroundJobRegistry();
         jobRegistry.Add<SampleHeartbeatJob, SampleHeartbeatPayload>("erp.sample.heartbeat");
         jobRegistry.Add<FailingJob, FailingPayload>("erp.tests.failing");
@@ -411,16 +424,48 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
             idempotencyKey: "heartbeat-integration", cancellationToken: CancellationToken.None);
         Assert.Equal(scheduledId, duplicateId);
 
-        // Use the fixture's service provider for workers
-        using var workerScope = _fixture.CreateScope();
-        var workerProvider = _fixture.SharedServiceProvider;
+        var factoryForWorker = _fixture.SharedServiceProvider.GetRequiredService<IDbContextFactory<PlatformDbContext>>();
+        var workerServices = new ServiceCollection();
+        workerServices.AddSingleton(factoryForWorker);
+        workerServices.AddSingleton(jobRegistry);
+        workerServices.AddSingleton(TimeProvider.System);
+        workerServices.AddLogging();
+        // var jobOptions = new BackgroundJobOptions { Enabled = true, LeaseSeconds: 30 };
+        // workerServices.AddSingleton(Microsoft.Extensions.Options.Options.Create(jobOptions));
+        var jobOpts = new BackgroundJobOptions();
+        jobOpts.Enabled = true;
+        jobOpts.LeaseSeconds = 30;
+        workerServices.AddSingleton(Microsoft.Extensions.Options.Options.Create(jobOpts));
+        workerServices.AddHttpContextAccessor();
+        workerServices.AddScoped<ExecutionOrganizationContext>();
+        workerServices.AddScoped<SampleHeartbeatJob>();
+        workerServices.AddScoped<FailingJob>();
+        var workerProvider = workerServices.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+
+        // Debug: Check if job exists before worker runs
+        using var checkDb = factoryForWorker.CreateDbContext();
+        var jobBefore = await checkDb.BackgroundJobs.IgnoreQueryFilters().Where(x => x.Id == scheduledId).ToListAsync(CancellationToken.None);
+        Console.WriteLine($"[DEBUG] Job before worker: Count={jobBefore.Count}, State={jobBefore.FirstOrDefault()?.State}, TenantId={jobBefore.FirstOrDefault()?.TenantId}, CompanyId={jobBefore.FirstOrDefault()?.CompanyId}");
+
+        // Create a test logger to capture worker logs
+        var loggerFactory = LoggerFactory.Create(builder => builder.AddConsole().SetMinimumLevel(LogLevel.Debug));
+        var workerLogger = loggerFactory.CreateLogger<PostgresBackgroundJobWorker>();
+
         var worker = new PostgresBackgroundJobWorker(
-            workerProvider.GetRequiredService<IDbContextFactory<PlatformDbContext>>(),
+            factoryForWorker,
             workerProvider.GetRequiredService<IServiceScopeFactory>(), jobRegistry,
             Options.Create(new BackgroundJobOptions { Enabled = true, LeaseSeconds = 30 }),
-            TimeProvider.System, NullLogger<PostgresBackgroundJobWorker>.Instance);
-        Assert.True(await worker.ExecuteNextAsync(CancellationToken.None));
-        using var jobCheckScope = _fixture.CreateScope();
+            TimeProvider.System, workerLogger);
+        var result = await worker.ExecuteNextAsync(CancellationToken.None);
+        Console.WriteLine($"[DEBUG] Worker ExecuteNextAsync result: {result}");
+
+        // Debug: Check job after worker runs
+        using var checkDb2 = factoryForWorker.CreateDbContext();
+        var jobAfter = await checkDb2.BackgroundJobs.IgnoreQueryFilters().Where(x => x.Id == scheduledId).ToListAsync(CancellationToken.None);
+        Console.WriteLine($"[DEBUG] Job after worker: Count={jobAfter.Count}, State={jobAfter.FirstOrDefault()?.State}, Attempts={jobAfter.FirstOrDefault()?.Attempts}, LeaseId={jobAfter.FirstOrDefault()?.LeaseId}, LockedUntilUtc={jobAfter.FirstOrDefault()?.LockedUntilUtc}");
+
+        Assert.True(result);
+        using var jobCheckScope = _fixture.CreateScope(tenantA, companyAId);
         var jobCheckDb = _fixture.GetRequiredService<PlatformDbContext>(jobCheckScope);
         var completedJob = await jobCheckDb.BackgroundJobs.IgnoreQueryFilters().SingleAsync(x => x.Id == scheduledId);
         Assert.Equal("succeeded", completedJob.State);
@@ -441,8 +486,10 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         var recoveryAudit = new AuditLogService(
             recoveryDb, tenantContext, companyContext,
             new HttpContextAccessor { HttpContext = requestContext }, new FixedClock(DateTimeOffset.UtcNow));
+        // Create BusinessTransactionCoordinator (parameterless - uses passed participant's connection)
+        var coordinator = new BusinessTransactionCoordinator();
         var recovery = new QueueOperationsService(recoveryDb, companyContext, new FixedClock(DateTimeOffset.UtcNow), recoveryAudit,
-            _fixture.CreateBusinessTransactionCoordinator());
+            coordinator);
         var snapshot = await recovery.GetAsync(50, CancellationToken.None);
         Assert.Contains(snapshot.Jobs, item => item.Id == failingId);
         Assert.True(await recovery.ReplayJobAsync(failingId, CancellationToken.None));
@@ -454,8 +501,8 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
         var outboxRegistry = new IntegrationEventRegistry();
         outboxRegistry.Add<SampleGreetingPublished>("sample.greeting.published.v1");
         var rolledBackEventId = Guid.NewGuid();
-        using var rollbackScope = _fixture.CreateScope(tenantA, companyAId);
-        var rollbackDb = _fixture.GetRequiredService<PlatformDbContext>(rollbackScope);
+        using var rollbackScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var rollbackDb = rollbackScope.GetRequiredService<PlatformDbContext>();
         await using var transaction = await rollbackDb.Database.BeginTransactionAsync(CancellationToken.None);
         var originalName = await rollbackDb.Companies.Where(x => x.Id == companyAId.Value)
             .Select(x => x.Name).SingleAsync(CancellationToken.None);
@@ -467,36 +514,36 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
             new SampleGreetingPublished(rolledBackEventId, DateTimeOffset.UtcNow, originalName));
         await rollbackDb.SaveChangesAsync(CancellationToken.None);
         await transaction.RollbackAsync(CancellationToken.None);
-        using var rollbackCheckScope = _fixture.CreateScope();
-        var rollbackCheckDb = _fixture.GetRequiredService<PlatformDbContext>(rollbackCheckScope);
+        using var rollbackCheckScope = _fixture.CreateIsolatedScope(session);
+        var rollbackCheckDb = rollbackCheckScope.GetRequiredService<PlatformDbContext>();
         Assert.False(await rollbackCheckDb.OutboxMessages.IgnoreQueryFilters().AnyAsync(x => x.Id == rolledBackEventId));
         Assert.NotEqual("Rolled back company", await rollbackCheckDb.Companies.IgnoreQueryFilters()
             .Where(x => x.Id == companyAId.Value).Select(x => x.Name).SingleAsync(CancellationToken.None));
 
         var publishedEvent = new SampleGreetingPublished(Guid.NewGuid(), DateTimeOffset.UtcNow, "durable");
-        using var outboxScope = _fixture.CreateScope(tenantA, companyAId);
-        var outboxDb = _fixture.GetRequiredService<PlatformDbContext>(outboxScope);
+        using var outboxScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var outboxDb = outboxScope.GetRequiredService<PlatformDbContext>();
         new PostgresOutboxWriter(
             outboxDb, tenantContext, companyContext, outboxRegistry,
             new HttpContextAccessor { HttpContext = requestContext }).Add(publishedEvent);
         await outboxDb.SaveChangesAsync(CancellationToken.None);
-        using var outboxProviderScope = _fixture.CreateScope();
+        using var outboxProviderScope = _fixture.CreateIsolatedScope(session);
         var outboxWorker = new PostgresOutboxWorker(
-            outboxProviderScope.ServiceProvider.GetRequiredService<IDbContextFactory<PlatformDbContext>>(),
-            outboxProviderScope.ServiceProvider.GetRequiredService<IServiceScopeFactory>(), outboxRegistry,
+            outboxProviderScope.ScopedProvider.GetRequiredService<IDbContextFactory<PlatformDbContext>>(),
+            outboxProviderScope.ScopedProvider.GetRequiredService<IServiceScopeFactory>(), outboxRegistry,
             Options.Create(new OutboxOptions { Enabled = true, LeaseSeconds = 30, MaxAttempts = 3 }),
             TimeProvider.System, NullLogger<PostgresOutboxWorker>.Instance);
         Assert.True(await outboxWorker.PublishNextAsync(CancellationToken.None));
-        using var outboxCheckScope = _fixture.CreateScope();
-        var outboxCheckDb = _fixture.GetRequiredService<PlatformDbContext>(outboxCheckScope);
+        using var outboxCheckScope = _fixture.CreateIsolatedScope(session);
+        var outboxCheckDb = outboxCheckScope.GetRequiredService<PlatformDbContext>();
         var delivered = await outboxCheckDb.OutboxMessages.IgnoreQueryFilters().SingleAsync(x => x.Id == publishedEvent.EventId);
         Assert.NotNull(delivered.ProcessedAtUtc);
         Assert.Null(delivered.DeadLetteredAtUtc);
         Assert.Equal(1, delivered.RetryCount);
 
         var deadLetterId = Guid.NewGuid();
-        using var deadLetterScope = _fixture.CreateScope(tenantA, companyAId);
-        var deadLetterDb = _fixture.GetRequiredService<PlatformDbContext>(deadLetterScope);
+        using var deadLetterScope = _fixture.CreateIsolatedScope(session, tenantA, companyAId);
+        var deadLetterDb = deadLetterScope.GetRequiredService<PlatformDbContext>();
         deadLetterDb.OutboxMessages.Add(new OutboxMessage
         {
             Id = deadLetterId,
@@ -516,7 +563,7 @@ public sealed class PostgresPersistenceTests : IClassFixture<StandaloneTestFixtu
             deadLetterDb, tenantContext, companyContext,
             new HttpContextAccessor { HttpContext = requestContext }, new FixedClock(DateTimeOffset.UtcNow));
         var deadLetterRecovery = new QueueOperationsService(deadLetterDb, companyContext, new FixedClock(DateTimeOffset.UtcNow), deadLetterRecoveryAudit,
-            _fixture.CreateBusinessTransactionCoordinator());
+            deadLetterScope.GetRequiredService<IBusinessTransactionCoordinator>());
         Assert.True(await deadLetterRecovery.ReplayOutboxAsync(deadLetterId, CancellationToken.None));
         Assert.False(await deadLetterRecovery.ReplayOutboxAsync(deadLetterId, CancellationToken.None));
         outboxCheckDb.ChangeTracker.Clear();
