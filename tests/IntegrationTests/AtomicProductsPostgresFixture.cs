@@ -1,6 +1,9 @@
 using Erp.Abstractions.Context;
 using Erp.Abstractions.Events;
+using Erp.Abstractions.Jobs;
 using Erp.Infrastructure;
+using Erp.Infrastructure.Events;
+using Erp.Infrastructure.Jobs;
 using Erp.Infrastructure.Persistence;
 using Erp.ModuleSystem;
 using Erp.Modules.Contacts;
@@ -25,6 +28,18 @@ public sealed class AtomicProductsPostgresFixture : IAsyncLifetime
     public async Task InitializeAsync()
     {
         await Container.StartAsync();
+
+        // Ensure pg_trgm extension is created for GIN trigram indexes
+        using (var conn = new Npgsql.NpgsqlConnection(Container.GetConnectionString()))
+        {
+            await conn.OpenAsync();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "CREATE EXTENSION IF NOT EXISTS pg_trgm;";
+                await cmd.ExecuteNonQueryAsync();
+            }
+        }
+
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
@@ -33,8 +48,20 @@ public sealed class AtomicProductsPostgresFixture : IAsyncLifetime
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddRouting(); // Required for AddAuthorizationBuilder in AddErpInfrastructure
+
+        // Configure modules
         new ContactsModule().ConfigureServices(services, configuration);
         new ProductsModule().ConfigureServices(services, configuration);
+
+        // Register IIntegrationEventRegistry and populate with events from modules that implement it
+        var eventRegistry = new IntegrationEventRegistry();
+        // Contacts and Products don't implement ConfigureIntegrationEvents - only Accounting, Inventory, Purchasing, Sales do
+        services.AddSingleton<IIntegrationEventRegistry>(eventRegistry);
+
+        // Register IBackgroundJobRegistry for background job services
+        services.AddSingleton<IBackgroundJobRegistry, BackgroundJobRegistry>();
+
         services.AddErpInfrastructure(configuration, new PermissionRegistry());
 
         await using var provider = services.BuildServiceProvider();

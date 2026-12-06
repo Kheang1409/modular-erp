@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Security.Claims;
@@ -414,7 +415,13 @@ public sealed class QueueReplayPostgresTests(QueueReplayPostgresFixture fixture)
             registrations.AddDbContext<PlatformDbContext>((provider, options) => options
                 .UseNpgsql(provider.GetRequiredService<IRelationalDatabaseSession>().Connection)
                 .AddInterceptors(provider.GetRequiredService<SaveHook>(), provider.GetRequiredService<QueueWriteProbe>()));
-            registrations.AddScoped<IBusinessTransactionCoordinator, BusinessTransactionCoordinator>();
+            // Register test-specific BusinessTransactionCoordinator that uses the shared connection
+            registrations.AddScoped<IBusinessTransactionCoordinator>(provider =>
+            {
+                var session = provider.GetRequiredService<IRelationalDatabaseSession>();
+                var platformDbContext = provider.GetRequiredService<PlatformDbContext>();
+                return new TestBusinessTransactionCoordinator(session.Connection, platformDbContext);
+            });
             registrations.AddScoped<AuditLogService>();
             registrations.AddScoped<InjectingAudit>();
             registrations.AddScoped<IAuditLogWriter>(provider => provider.GetRequiredService<InjectingAudit>());
@@ -569,6 +576,255 @@ public sealed class QueueReplayPostgresTests(QueueReplayPostgresFixture fixture)
     {
         public static DateTimeOffset Now { get; } = new(2026, 10, 21, 12, 0, 0, TimeSpan.Zero);
         public DateTimeOffset UtcNow => Now;
+    }
+    private sealed class TestDbContextFactory(DbContextOptions<PlatformDbContext> options) : IDbContextFactory<PlatformDbContext>
+    {
+        public PlatformDbContext CreateDbContext() => new PlatformDbContext(options);
+    }
+
+    /// <summary>
+    /// Test-specific BusinessTransactionCoordinator that uses a pre-existing shared connection
+    /// and does NOT dispose it when the transaction completes. This allows multiple transactions
+    /// to reuse the same connection within a test session.
+    /// </summary>
+    private sealed class TestBusinessTransactionCoordinator(
+        DbConnection sharedConnection,
+        PlatformDbContext scopedPlatformDbContext) : IBusinessTransactionCoordinator
+    {
+        private readonly HashSet<ITransactionParticipant> _participants = new(ReferenceEqualityComparer.Instance);
+        private readonly List<TestBusinessTransactionScope> _scopes = [];
+        private DbTransaction? _transaction;
+        private readonly PlatformDbContext _platformContext = scopedPlatformDbContext;
+        private bool _rollbackOnly;
+        private bool _faulted;
+
+        public async Task<IBusinessTransaction> BeginAsync(
+            ITransactionParticipant participant,
+            CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(participant);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (_faulted)
+                throw new InvalidOperationException("Transaction cleanup failed. Start the next operation in a fresh service scope.");
+            if (_rollbackOnly)
+                throw new InvalidOperationException("The current operation must roll back before another transaction can begin.");
+
+            var isRoot = _scopes.Count == 0;
+
+            if (isRoot)
+            {
+                // Check for pending changes BEFORE beginning transaction
+                if (_platformContext.ChangeTracker.HasChanges() || participant.HasPendingChanges)
+                    throw new InvalidOperationException("Begin the business transaction before staging persistence changes.");
+
+                // Ensure the shared connection is open
+                if (sharedConnection.State != ConnectionState.Open)
+                {
+                    await sharedConnection.OpenAsync(cancellationToken);
+                }
+
+                // Begin transaction on the shared connection
+                _transaction = await sharedConnection.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken);
+
+                // Use the scoped PlatformDbContext (from DI) for the platform context.
+                // This ensures AuditLogService and other services using PlatformDbContext share the same instance.
+                // Enlist the platform context in the transaction
+                await _platformContext.Database.UseTransactionAsync(_transaction, cancellationToken);
+                _participants.Add(_platformContext);
+            }
+            else
+            {
+                // Nested transaction - verify the existing transaction is still valid
+                if (_transaction is null)
+                    throw new InvalidOperationException("No active transaction for nested scope.");
+            }
+
+            try
+            {
+                // Verify no pending changes in the platform context (for root) or participant (for nested)
+                // Handle case where participant might be disposed (e.g., after a failed transaction retry)
+                bool participantHasChanges = false;
+                try
+                {
+                    participantHasChanges = participant.HasPendingChanges;
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Participant was disposed (likely from a previous failed transaction), treat as no pending changes
+                    participantHasChanges = false;
+                }
+                if (isRoot)
+                {
+                    if (_platformContext.ChangeTracker.HasChanges() || participantHasChanges)
+                        throw new InvalidOperationException("Begin the business transaction before staging persistence changes.");
+                    _participants.Add(_platformContext);
+                }
+
+                var scope = new TestBusinessTransactionScope(this, isRoot, participant);
+                _scopes.Add(scope);
+                return scope;
+            }
+            catch (Exception exception)
+            {
+                _rollbackOnly = true;
+                if (isRoot && _transaction is not null)
+                {
+                    await RollbackAfterFailureAsync(exception);
+                    _rollbackOnly = false;
+                }
+                throw;
+            }
+        }
+
+        private async Task CommitAsync(TestBusinessTransactionScope scope, CancellationToken cancellationToken)
+        {
+            EnsureActive(scope);
+            if (scope.Completed)
+                throw new InvalidOperationException("This transaction scope has already completed.");
+            if (!ReferenceEquals(_scopes[^1], scope))
+                throw new InvalidOperationException("Complete and dispose nested transaction scopes before committing their parent.");
+            if (_rollbackOnly)
+                throw new InvalidOperationException("An unfinished nested transaction requires the entire operation to roll back.");
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!scope.IsRoot)
+            {
+                scope.Completed = true;
+                return;
+            }
+
+            try
+            {
+                // Save changes for all participants
+                foreach (var participant in _participants)
+                {
+                    if (participant is DbContext ctx && ctx.ChangeTracker.HasChanges())
+                    {
+                        await ctx.SaveChangesAsync(cancellationToken);
+                    }
+                }
+
+                await _transaction!.CommitAsync(cancellationToken);
+                scope.Completed = true;
+            }
+            catch (Exception exception)
+            {
+                _rollbackOnly = true;
+                await RollbackAfterFailureAsync(exception);
+                throw;
+            }
+
+            await FinishAsync(rollback: false);
+        }
+
+        private async ValueTask DisposeAsync(TestBusinessTransactionScope scope)
+        {
+            if (!_scopes.Contains(scope)) return;
+
+            if (scope.IsRoot || !ReferenceEquals(_scopes[^1], scope))
+            {
+                // Out-of-order disposal always rolls back and cannot leave a connection enlisted.
+                try
+                {
+                    if (_transaction is not null)
+                        await FinishAsync(rollback: !scope.IsRoot || !scope.Completed || _rollbackOnly);
+                }
+                finally
+                {
+                    _scopes.Clear();
+                    _rollbackOnly = false;
+                }
+                return;
+            }
+
+            if (!scope.Completed) _rollbackOnly = true;
+            _scopes.RemoveAt(_scopes.Count - 1);
+        }
+
+        private void EnsureActive(TestBusinessTransactionScope scope)
+        {
+            ObjectDisposedException.ThrowIf(!_scopes.Contains(scope) || _transaction is null, scope);
+        }
+
+        private async Task RollbackAfterFailureAsync(Exception originalException)
+        {
+            try { await FinishAsync(rollback: true); }
+            catch (Exception cleanupException)
+            {
+                // Preserve the business failure while retaining evidence of a failed cleanup.
+                originalException.Data["TransactionCleanupException"] = cleanupException;
+            }
+        }
+
+        private async Task FinishAsync(bool rollback)
+        {
+            var transaction = _transaction;
+            var participants = _participants.ToArray();
+            _participants.Clear();
+            var errors = new List<Exception>();
+
+            if (rollback)
+            {
+                try
+                {
+                    if (transaction is not null)
+                        await transaction.RollbackAsync(CancellationToken.None);
+                }
+                catch (Exception exception) { errors.Add(exception); }
+            }
+
+            foreach (var participant in participants)
+            {
+                try { await participant.EnlistAsync(null, CancellationToken.None); }
+                catch (Exception exception) { errors.Add(exception); }
+            }
+
+            try
+            {
+                if (transaction is not null)
+                    await transaction.DisposeAsync();
+            }
+            catch (Exception exception) { errors.Add(exception); }
+
+            if (rollback)
+            {
+                foreach (var participant in participants)
+                {
+                    try { participant.DiscardChanges(); }
+                    catch (Exception exception) { errors.Add(exception); }
+                }
+            }
+
+            // Do NOT dispose the platform context or shared connection - they are owned by the test scope
+            _transaction = null;
+
+            if (errors.Count != 0)
+            {
+                _faulted = true;
+                throw new AggregateException("One or more database transaction cleanup operations failed.", errors);
+            }
+        }
+
+        private sealed class TestBusinessTransactionScope(
+            TestBusinessTransactionCoordinator coordinator,
+            bool isRoot,
+            ITransactionParticipant enlistedParticipant) : IBusinessTransaction
+        {
+            public bool IsRoot { get; } = isRoot;
+            public bool Completed { get; set; }
+            public ITransactionParticipant EnlistedParticipant { get; } = enlistedParticipant;
+
+            public Task CommitAsync(CancellationToken cancellationToken) => coordinator.CommitAsync(this, cancellationToken);
+            public ValueTask DisposeAsync() => coordinator.DisposeAsync(this);
+
+            public TContext GetEnlistedContext<TContext>() where TContext : class, ITransactionParticipant
+            {
+                if (EnlistedParticipant is TContext context)
+                    return context;
+                throw new InvalidOperationException($"The enlisted participant is not of type {typeof(TContext).Name}.");
+            }
+        }
     }
 }
 
