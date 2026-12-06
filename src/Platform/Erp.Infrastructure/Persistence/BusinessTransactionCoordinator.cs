@@ -3,27 +3,23 @@ using System.Data.Common;
 using Erp.Abstractions.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
-using Microsoft.Extensions.DependencyInjection;
 
 namespace Erp.Infrastructure.Persistence;
 
 /// <summary>
-/// Coordinates one local PostgreSQL transaction across explicitly enlisted contexts using DbContext factories.
-/// Each transaction gets its own dedicated connection; participating contexts are created from factories
-/// and enlisted in the shared transaction. Pooled contexts (AddDbContextPool) are used for read-only
-/// operations outside of explicit transactions.
+/// Coordinates one local PostgreSQL transaction across explicitly enlisted participant contexts.
+/// The root participant's connection is used for the transaction; nested participants are enlisted in the same transaction.
 /// </summary>
-public sealed class BusinessTransactionCoordinator(
-    IDbContextFactory<PlatformDbContext> platformDbContextFactory,
-    IServiceProvider serviceProvider) : IBusinessTransactionCoordinator
+public sealed class BusinessTransactionCoordinator : IBusinessTransactionCoordinator
 {
     private readonly HashSet<ITransactionParticipant> _participants = new(ReferenceEqualityComparer.Instance);
     private readonly List<BusinessTransactionScope> _scopes = [];
     private DbConnection? _transactionConnection;
-    private PlatformDbContext? _platformContext;
     private IDbContextTransaction? _transaction;
     private bool _rollbackOnly;
     private bool _faulted;
+
+    public BusinessTransactionCoordinator() { }
 
     public async Task<IBusinessTransaction> BeginAsync(
         ITransactionParticipant participant,
@@ -43,44 +39,39 @@ public sealed class BusinessTransactionCoordinator(
 
         if (isRoot)
         {
-            // Create a new dedicated connection for this transaction
-            _platformContext = await platformDbContextFactory.CreateDbContextAsync(cancellationToken);
-            _transactionConnection = _platformContext.Database.GetDbConnection();
-            await _transactionConnection.OpenAsync(cancellationToken);
+            // Use the passed participant as the root context
+            if (participant is not DbContext rootDbContext)
+                throw new InvalidOperationException("Root participant must be a DbContext.");
 
-            // Begin transaction on the platform context
-            _transaction = await _platformContext.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+            _transactionConnection = rootDbContext.Database.GetDbConnection();
+            if (_transactionConnection.State != System.Data.ConnectionState.Open)
+                await _transactionConnection.OpenAsync(cancellationToken);
 
-            // Verify no pending changes in the new context
-            if (_platformContext.ChangeTracker.HasChanges() || participant.HasPendingChanges)
+            // Begin transaction on the participant's connection
+            _transaction = await rootDbContext.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+
+            // Verify no pending changes
+            if (rootDbContext.ChangeTracker.HasChanges() || participant.HasPendingChanges)
                 throw new InvalidOperationException("Begin the business transaction before staging persistence changes.");
 
-            _participants.Add(_platformContext);
+            _participants.Add(participant);
+
+            var scope = new BusinessTransactionScope(this, isRoot, participant);
+            _scopes.Add(scope);
+            return scope;
         }
 
         try
         {
-            // Create a NEW instance of the participant's DbContext type using its factory,
-            // enlisted in the shared transaction.
-            var participantType = participant.GetType();
-            var factoryType = typeof(IDbContextFactory<>).MakeGenericType(participantType);
-            var factory = serviceProvider.GetRequiredService(factoryType);
+            // Enlist the passed participant directly in the shared transaction
+            await participant.EnlistAsync(_transaction!.GetDbTransaction(), cancellationToken);
 
-            var createDbContextAsync = factoryType.GetMethod(nameof(IDbContextFactory<DbContext>.CreateDbContextAsync))!;
-            var task = (Task)createDbContextAsync.Invoke(factory, [cancellationToken])!;
-            await task.ConfigureAwait(false);
-            var resultProperty = task.GetType().GetProperty("Result");
-            var newParticipant = (ITransactionParticipant)resultProperty!.GetValue(task)!;
-
-            // Enlist the new participant in the shared transaction
-            await newParticipant.EnlistAsync(_transaction!.GetDbTransaction(), cancellationToken);
-
-            if (_participants.Add(newParticipant))
+            if (_participants.Add(participant))
             {
                 // The participant is now enlisted
             }
 
-            var scope = new BusinessTransactionScope(this, isRoot, newParticipant);
+            var scope = new BusinessTransactionScope(this, isRoot, participant);
             _scopes.Add(scope);
             return scope;
         }
@@ -215,21 +206,9 @@ public sealed class BusinessTransactionCoordinator(
             }
         }
 
-        // Dispose the platform context and connection
-        if (_platformContext is not null)
-        {
-            try { await _platformContext.DisposeAsync(); }
-            catch (Exception exception) { errors.Add(exception); }
-            _platformContext = null;
-        }
-
-        if (_transactionConnection is not null)
-        {
-            try { await _transactionConnection.DisposeAsync(); }
-            catch (Exception exception) { errors.Add(exception); }
-            _transactionConnection = null;
-        }
-
+        // Coordinator does not own participant contexts or their connection - they belong to the caller
+        _participants.Clear();
+        _transactionConnection = null;
         _transaction = null;
 
         if (errors.Count != 0)
