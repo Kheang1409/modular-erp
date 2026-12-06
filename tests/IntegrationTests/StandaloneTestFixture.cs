@@ -107,6 +107,7 @@ public sealed class StandaloneTestFixture : IAsyncLifetime
         _migrationProvider = migrationServices.BuildServiceProvider();
 
         // Also create a shared service provider for backward compatibility
+        // Use scoped DbContexts (not pooled) so that scoped ITenantContext/ICompanyContext work correctly
         var sharedServices = new ServiceCollection();
         sharedServices.AddLogging();
         sharedServices.AddRouting(); // Required for AddAuthorizationBuilder in AddErpInfrastructure
@@ -122,6 +123,11 @@ public sealed class StandaloneTestFixture : IAsyncLifetime
         new ProjectsModule().ConfigureServices(sharedServices, configuration);
         new ReportingModule().ConfigureServices(sharedServices, configuration);
         sharedServices.AddErpInfrastructure(configuration, new PermissionRegistry());
+
+        // Replace pooled DbContext registrations with scoped equivalents
+        // This ensures scoped ITenantContext/ICompanyContext are properly resolved per scope
+        ReplacePooledDbContextsWithConnectionString(sharedServices, ConnectionString);
+
         _sharedProvider = sharedServices.BuildServiceProvider();
 
         // Run migrations for all DbContexts
@@ -255,6 +261,200 @@ public sealed class StandaloneTestFixture : IAsyncLifetime
         var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
 
         return new TestScope(provider, session.Connection, effectiveTenantId, effectiveCompanyId);
+    }
+
+    /// <summary>
+    /// Creates a system scope without tenant/company context injection.
+    /// This allows testing database-level constraints (foreign keys, etc.) that would otherwise
+    /// be caught by the application-level tenant validation.
+    /// </summary>
+    public TestScope CreateSystemScope(TestSession session, Action<IServiceCollection>? configureServices = null)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = ConnectionString
+            }).Build();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddRouting(); // Required for AddAuthorizationBuilder in AddErpInfrastructure
+
+        // Configure all modules with production pooling
+        new ContactsModule().ConfigureServices(services, configuration);
+        new ProductsModule().ConfigureServices(services, configuration);
+        new AccountingModule().ConfigureServices(services, configuration);
+        new CrmModule().ConfigureServices(services, configuration);
+        new SalesModule().ConfigureServices(services, configuration);
+        new PurchasingModule().ConfigureServices(services, configuration);
+        new InventoryModule().ConfigureServices(services, configuration);
+        new HcmModule().ConfigureServices(services, configuration);
+        new ManufacturingModule().ConfigureServices(services, configuration);
+        new ProjectsModule().ConfigureServices(services, configuration);
+        new ReportingModule().ConfigureServices(services, configuration);
+
+        // Register IIntegrationEventRegistry and populate with events from modules that implement it
+        var eventRegistry = new IntegrationEventRegistry();
+        new AccountingModule().ConfigureIntegrationEvents(eventRegistry);
+        new InventoryModule().ConfigureIntegrationEvents(eventRegistry);
+        new PurchasingModule().ConfigureIntegrationEvents(eventRegistry);
+        new SalesModule().ConfigureIntegrationEvents(eventRegistry);
+        services.AddSingleton<IIntegrationEventRegistry>(eventRegistry);
+
+        services.AddErpInfrastructure(configuration, new PermissionRegistry());
+
+        // Allow additional service configuration
+        configureServices?.Invoke(services);
+
+        // Replace pooled DbContext registrations with scoped equivalents that use the session's shared connection
+        // but DO NOT inject tenant/company context (for system-level operations)
+        services.AddSingleton<DbConnection>(session.Connection);
+        // Note: No ITenantContext/ICompanyContext registration - DbContexts will receive null context
+
+        ReplacePooledDbContextsWithSharedConnectionForSystem(services, session.Connection);
+
+        // Register a test-specific BusinessTransactionCoordinator
+        services.AddScoped<IBusinessTransactionCoordinator>(sp =>
+            new TestBusinessTransactionCoordinator(
+                session.Connection,
+                sp.GetRequiredService<PlatformDbContext>()));
+
+        // Build provider
+        var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+
+        return new TestScope(provider, session.Connection, TenantId.New(), CompanyId.New());
+    }
+
+    /// <summary>
+    /// Replaces pooled DbContext registrations with scoped equivalents that use a shared connection
+    /// but do NOT inject tenant/company context (for system-level operations).
+    /// </summary>
+    private static void ReplacePooledDbContextsWithSharedConnectionForSystem(ServiceCollection services, DbConnection sharedConnection)
+    {
+        var dbContextTypes = new[]
+        {
+            typeof(PlatformDbContext),
+            typeof(ContactsDbContext),
+            typeof(ProductsDbContext),
+            typeof(AccountingDbContext),
+            typeof(CrmDbContext),
+            typeof(SalesDbContext),
+            typeof(PurchasingDbContext),
+            typeof(InventoryDbContext),
+            typeof(HcmDbContext),
+            typeof(ManufacturingDbContext),
+            typeof(ProjectsDbContext),
+        };
+
+        foreach (var dbContextType in dbContextTypes)
+        {
+            // Remove all pooled registrations for this DbContext type
+            var descriptorsToRemove = services.Where(d =>
+            {
+                var serviceType = d.ServiceType;
+
+                // Check for generic registrations with this DbContext as type argument
+                if (serviceType.IsGenericType)
+                {
+                    var typeArgs = serviceType.GetGenericArguments();
+                    if (typeArgs.Length == 1 && typeArgs[0] == dbContextType)
+                    {
+                        var genericDefName = serviceType.GetGenericTypeDefinition().Name;
+                        bool isPlatform = dbContextType == typeof(PlatformDbContext);
+                        if (genericDefName == "DbContextOptions`1" ||
+                            genericDefName == "IScopedDbContextLease`1" ||
+                            genericDefName == "IDbContextFactory`1" ||
+                            (genericDefName == "IDbContextPool`1" && !isPlatform) ||
+                            serviceType == dbContextType)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                // Also match the non-generic DbContext type registration
+                if (serviceType == dbContextType)
+                {
+                    return true;
+                }
+                return false;
+            }).ToList();
+
+            foreach (var descriptor in descriptorsToRemove)
+            {
+                services.Remove(descriptor);
+            }
+        }
+
+        // Register DbContexts with shared connection but NO tenant/company context injection
+        RegisterPlatformDbContextWithSharedConnectionForSystem(services, sharedConnection);
+        RegisterDbContextWithSharedConnectionForSystem<ContactsDbContext>(services, sharedConnection, "contacts");
+        RegisterDbContextWithSharedConnectionForSystem<ProductsDbContext>(services, sharedConnection, "products");
+        RegisterDbContextWithSharedConnectionForSystem<AccountingDbContext>(services, sharedConnection, "accounting");
+        RegisterDbContextWithSharedConnectionForSystem<CrmDbContext>(services, sharedConnection, "crm");
+        RegisterDbContextWithSharedConnectionForSystem<SalesDbContext>(services, sharedConnection, "sales");
+        RegisterDbContextWithSharedConnectionForSystem<PurchasingDbContext>(services, sharedConnection, "purchasing");
+        RegisterDbContextWithSharedConnectionForSystem<InventoryDbContext>(services, sharedConnection, "inventory");
+        RegisterDbContextWithSharedConnectionForSystem<HcmDbContext>(services, sharedConnection, "hcm");
+        RegisterDbContextWithSharedConnectionForSystem<ManufacturingDbContext>(services, sharedConnection, "manufacturing");
+        RegisterDbContextWithSharedConnectionForSystem<ProjectsDbContext>(services, sharedConnection, "projects");
+    }
+
+    private static void RegisterPlatformDbContextWithSharedConnectionForSystem(ServiceCollection services, DbConnection sharedConnection)
+    {
+        // Register DbContextOptions as scoped so tests can add interceptors via configureServices
+        services.AddScoped<DbContextOptions<PlatformDbContext>>(sp =>
+        {
+            var builder = new DbContextOptionsBuilder<PlatformDbContext>()
+                .UseNpgsql(sharedConnection, npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "platform"))
+                .EnableSensitiveDataLogging(false);
+
+            // Allow tests to register additional interceptors
+            var saveChangesInterceptors = sp.GetServices<ISaveChangesInterceptor>();
+            var commandInterceptors = sp.GetServices<DbCommandInterceptor>();
+            var allInterceptors = saveChangesInterceptors.Cast<IInterceptor>().Concat(commandInterceptors.Cast<IInterceptor>());
+            foreach (var interceptor in allInterceptors)
+            {
+                builder.AddInterceptors(interceptor);
+            }
+
+            return builder.Options;
+        });
+
+        // Register scoped PlatformDbContext WITHOUT tenant context injection
+        services.AddScoped<PlatformDbContext>(sp =>
+        {
+            var options = sp.GetRequiredService<DbContextOptions<PlatformDbContext>>();
+            return (PlatformDbContext)Activator.CreateInstance(typeof(PlatformDbContext), options, (ITenantContext?)null)!;
+        });
+
+        // Register factory adapter
+        services.AddScoped<IDbContextFactory<PlatformDbContext>, SharedConnectionDbContextFactoryAdapter<PlatformDbContext>>();
+    }
+
+    private static void RegisterDbContextWithSharedConnectionForSystem<TContext>(
+        ServiceCollection services,
+        DbConnection sharedConnection,
+        string schema) where TContext : DbContext
+    {
+        // Register DbContextOptions using shared connection
+        services.AddScoped<DbContextOptions<TContext>>(sp =>
+        {
+            var options = new DbContextOptionsBuilder<TContext>()
+                .UseNpgsql(sharedConnection, npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", schema))
+                .EnableSensitiveDataLogging(false)
+                .Options;
+            return options;
+        });
+
+        // Register DbContext WITHOUT tenant/company context injection
+        services.AddScoped<TContext>(sp =>
+        {
+            var options = sp.GetRequiredService<DbContextOptions<TContext>>();
+            return (TContext)Activator.CreateInstance(typeof(TContext), options)!;
+        });
+
+        // Register IDbContextFactory
+        services.AddScoped<IDbContextFactory<TContext>, SharedConnectionDbContextFactoryAdapter<TContext>>();
     }
 
     /// <summary>
@@ -746,6 +946,153 @@ public sealed class StandaloneTestFixture : IAsyncLifetime
     }
 
     /// <summary>
+    /// Replaces pooled DbContext registrations (AddDbContextPool) with scoped equivalents that use a connection string
+    /// (not a shared connection). This enables scoped ITenantContext/ICompanyContext to work correctly
+    /// with the shared service provider for backward compatibility.
+    /// IMPORTANT: Does NOT replace IDbContextFactory/IDbContextPool from AddPooledDbContextFactory,
+    /// as hosted services (like BackgroundJobWorker) resolve these from the root provider.
+    /// </summary>
+    private static void ReplacePooledDbContextsWithConnectionString(ServiceCollection services, string connectionString)
+    {
+        var dbContextTypes = new[]
+        {
+            typeof(PlatformDbContext),
+            typeof(ContactsDbContext),
+            typeof(ProductsDbContext),
+            typeof(AccountingDbContext),
+            typeof(CrmDbContext),
+            typeof(SalesDbContext),
+            typeof(PurchasingDbContext),
+            typeof(InventoryDbContext),
+            typeof(HcmDbContext),
+            typeof(ManufacturingDbContext),
+            typeof(ProjectsDbContext),
+        };
+
+        foreach (var dbContextType in dbContextTypes)
+        {
+            // Remove pooled DbContext registrations (from AddDbContextPool)
+            // Keep IDbContextFactory and IDbContextPool (from AddPooledDbContextFactory) for hosted services
+            var descriptorsToRemove = services.Where(d =>
+            {
+                var serviceType = d.ServiceType;
+
+                if (serviceType.IsGenericType)
+                {
+                    var typeArgs = serviceType.GetGenericArguments();
+                    if (typeArgs.Length == 1 && typeArgs[0] == dbContextType)
+                    {
+                        var genericDefName = serviceType.GetGenericTypeDefinition().Name;
+                        // Remove: DbContextOptions, IScopedDbContextLease (pool lease), and the DbContext itself
+                        // Keep: IDbContextFactory, IDbContextPool (for AddPooledDbContextFactory)
+                        if (genericDefName == "DbContextOptions`1" ||
+                            genericDefName == "IScopedDbContextLease`1" ||
+                            serviceType == dbContextType)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if (serviceType == dbContextType)
+                {
+                    return true;
+                }
+                return false;
+            }).ToList();
+
+            foreach (var descriptor in descriptorsToRemove)
+            {
+                services.Remove(descriptor);
+            }
+        }
+
+        // Register DbContexts with connection string (scoped, not pooled)
+        RegisterPlatformDbContextWithConnectionString(services, connectionString);
+        RegisterDbContextWithConnectionString<ContactsDbContext>(services, connectionString, "contacts");
+        RegisterDbContextWithConnectionString<ProductsDbContext>(services, connectionString, "products");
+        RegisterDbContextWithConnectionString<AccountingDbContext>(services, connectionString, "accounting");
+        RegisterDbContextWithConnectionString<CrmDbContext>(services, connectionString, "crm");
+        RegisterDbContextWithConnectionString<SalesDbContext>(services, connectionString, "sales");
+        RegisterDbContextWithConnectionString<PurchasingDbContext>(services, connectionString, "purchasing");
+        RegisterDbContextWithConnectionString<InventoryDbContext>(services, connectionString, "inventory");
+        RegisterDbContextWithConnectionString<HcmDbContext>(services, connectionString, "hcm");
+        RegisterDbContextWithConnectionString<ManufacturingDbContext>(services, connectionString, "manufacturing");
+        RegisterDbContextWithConnectionString<ProjectsDbContext>(services, connectionString, "projects");
+    }
+
+    private static void RegisterPlatformDbContextWithConnectionString(ServiceCollection services, string connectionString)
+    {
+        services.AddScoped<DbContextOptions<PlatformDbContext>>(sp =>
+        {
+            var builder = new DbContextOptionsBuilder<PlatformDbContext>()
+                .UseNpgsql(connectionString, npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "platform"))
+                .EnableSensitiveDataLogging(false);
+            return builder.Options;
+        });
+
+        services.AddScoped<PlatformDbContext>(sp =>
+        {
+            var options = sp.GetRequiredService<DbContextOptions<PlatformDbContext>>();
+            var tenantContext = sp.GetRequiredService<ITenantContext>();
+            return (PlatformDbContext)Activator.CreateInstance(typeof(PlatformDbContext), options, tenantContext)!;
+        });
+
+        // Do NOT register IDbContextFactory here - preserve the singleton pooled factory from AddPooledDbContextFactory
+        // which is required by hosted services (e.g., PostgresBackgroundJobWorker) resolving from root provider
+    }
+
+    private static void RegisterDbContextWithConnectionString<TContext>(
+        ServiceCollection services,
+        string connectionString,
+        string schema) where TContext : DbContext
+    {
+        services.AddScoped<DbContextOptions<TContext>>(sp =>
+        {
+            var options = new DbContextOptionsBuilder<TContext>()
+                .UseNpgsql(connectionString, npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", schema))
+                .EnableSensitiveDataLogging(false)
+                .Options;
+            return options;
+        });
+
+        services.AddScoped<TContext>(sp =>
+        {
+            var options = sp.GetRequiredService<DbContextOptions<TContext>>();
+            var tenantContext = sp.GetRequiredService<ITenantContext>();
+            var companyContext = sp.GetRequiredService<ICompanyContext>();
+            return (TContext)Activator.CreateInstance(typeof(TContext), options, tenantContext, companyContext)!;
+        });
+
+        // Do NOT register IDbContextFactory here - preserve the singleton pooled factory from AddPooledDbContextFactory
+    }
+
+    /// <summary>
+    /// Adapter to make a DbContext (with connection string) work with IDbContextFactory.
+    /// Creates a NEW instance each time, using the connection string and injecting tenant/company context.
+    /// </summary>
+    private sealed class ConnectionStringDbContextFactoryAdapter<TContext>(IServiceProvider serviceProvider) : IDbContextFactory<TContext>
+        where TContext : DbContext
+    {
+        public TContext CreateDbContext()
+        {
+            var options = serviceProvider.GetRequiredService<DbContextOptions<TContext>>();
+            var tenantContext = serviceProvider.GetRequiredService<ITenantContext>();
+            if (typeof(TContext) == typeof(PlatformDbContext))
+            {
+                return (TContext)Activator.CreateInstance(typeof(TContext), options, tenantContext)!;
+            }
+            var companyContext = serviceProvider.GetRequiredService<ICompanyContext>();
+            return (TContext)Activator.CreateInstance(typeof(TContext), options, tenantContext, companyContext)!;
+        }
+
+        public async ValueTask<TContext> CreateDbContextAsync(CancellationToken cancellationToken = default)
+        {
+            await Task.CompletedTask;
+            return CreateDbContext();
+        }
+    }
+
+    /// <summary>
     /// Adapter to make a DbContext (with connection string) work with IDbContextFactory.
     /// Creates a NEW instance each time, using the connection string and injecting tenant/company context.
     /// </summary>
@@ -806,10 +1153,10 @@ public sealed class StandaloneTestFixture : IAsyncLifetime
     public T GetMigrationService<T>() where T : notnull => _migrationProvider!.GetRequiredService<T>();
 
     /// <summary>
-    /// Creates a BusinessTransactionCoordinator using the migration provider's factories.
+    /// Creates a BusinessTransactionCoordinator (parameterless - uses passed participant's connection).
     /// </summary>
     public IBusinessTransactionCoordinator CreateBusinessTransactionCoordinator() =>
-        new BusinessTransactionCoordinator(_migrationProvider!.GetRequiredService<IDbContextFactory<PlatformDbContext>>(), _migrationProvider!);
+        new BusinessTransactionCoordinator();
 
     /// <summary>
     /// Creates a new service scope for test isolation with the specified tenant and company (backward compatible API).
@@ -824,6 +1171,208 @@ public sealed class StandaloneTestFixture : IAsyncLifetime
             orgContext.Set(tenantId ?? TenantId.New(), companyId ?? CompanyId.New());
         }
         return scope;
+    }
+
+    /// <summary>
+    /// Creates a system scope without tenant/company context (backward compatible API).
+    /// Creates a new service provider with the same configuration as the shared provider
+    /// but with ITenantContext/ICompanyContext registered as singleton null implementations,
+    /// allowing system-level operations like seeding tenants without tenant validation.
+    /// Replaces pooled DbContexts with scoped equivalents that don't inject tenant/company context.
+    /// </summary>
+    public IServiceScope CreateSystemScope()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = ConnectionString
+            }).Build();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddRouting(); // Required for AddAuthorizationBuilder in AddErpInfrastructure
+
+        // Configure all modules with production pooling
+        new ContactsModule().ConfigureServices(services, configuration);
+        new ProductsModule().ConfigureServices(services, configuration);
+        new AccountingModule().ConfigureServices(services, configuration);
+        new CrmModule().ConfigureServices(services, configuration);
+        new SalesModule().ConfigureServices(services, configuration);
+        new PurchasingModule().ConfigureServices(services, configuration);
+        new InventoryModule().ConfigureServices(services, configuration);
+        new HcmModule().ConfigureServices(services, configuration);
+        new ManufacturingModule().ConfigureServices(services, configuration);
+        new ProjectsModule().ConfigureServices(services, configuration);
+        new ReportingModule().ConfigureServices(services, configuration);
+
+        // Register IIntegrationEventRegistry and populate with events from modules that implement it
+        var eventRegistry = new IntegrationEventRegistry();
+        new AccountingModule().ConfigureIntegrationEvents(eventRegistry);
+        new InventoryModule().ConfigureIntegrationEvents(eventRegistry);
+        new PurchasingModule().ConfigureIntegrationEvents(eventRegistry);
+        new SalesModule().ConfigureIntegrationEvents(eventRegistry);
+        services.AddSingleton<IIntegrationEventRegistry>(eventRegistry);
+
+        services.AddErpInfrastructure(configuration, new PermissionRegistry());
+
+        // Register ITenantContext/ICompanyContext to resolve as null
+        // This allows DbContext pooling to work (pool factory resolves from root provider)
+        // while DbContext instances receive null tenant/company context, skipping validation
+        services.AddSingleton<ITenantContext>(_ => null!);
+        services.AddSingleton<ICompanyContext>(_ => null!);
+
+        // Replace pooled DbContext registrations with scoped equivalents that don't inject tenant/company context
+        ReplacePooledDbContextsWithConnectionStringForSystem(services, ConnectionString);
+
+        var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        return provider.CreateScope();
+    }
+
+    /// <summary>
+    /// Replaces pooled DbContext registrations with scoped equivalents that use a connection string
+    /// and do NOT inject tenant/company context (for system-level operations).
+    /// </summary>
+    private static void ReplacePooledDbContextsWithConnectionStringForSystem(ServiceCollection services, string connectionString)
+    {
+        var dbContextTypes = new[]
+        {
+            typeof(PlatformDbContext),
+            typeof(ContactsDbContext),
+            typeof(ProductsDbContext),
+            typeof(AccountingDbContext),
+            typeof(CrmDbContext),
+            typeof(SalesDbContext),
+            typeof(PurchasingDbContext),
+            typeof(InventoryDbContext),
+            typeof(HcmDbContext),
+            typeof(ManufacturingDbContext),
+            typeof(ProjectsDbContext),
+        };
+
+        foreach (var dbContextType in dbContextTypes)
+        {
+            // Remove all pooled registrations for this DbContext type
+            var descriptorsToRemove = services.Where(d =>
+            {
+                var serviceType = d.ServiceType;
+
+                if (serviceType.IsGenericType)
+                {
+                    var typeArgs = serviceType.GetGenericArguments();
+                    if (typeArgs.Length == 1 && typeArgs[0] == dbContextType)
+                    {
+                        var genericDefName = serviceType.GetGenericTypeDefinition().Name;
+                        bool isPlatform = dbContextType == typeof(PlatformDbContext);
+                        if (genericDefName == "DbContextOptions`1" ||
+                            genericDefName == "IScopedDbContextLease`1" ||
+                            genericDefName == "IDbContextFactory`1" ||
+                            (genericDefName == "IDbContextPool`1" && !isPlatform) ||
+                            serviceType == dbContextType)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if (serviceType == dbContextType)
+                {
+                    return true;
+                }
+                return false;
+            }).ToList();
+
+            foreach (var descriptor in descriptorsToRemove)
+            {
+                services.Remove(descriptor);
+            }
+        }
+
+        // Register DbContexts with connection string (scoped, not pooled), NO tenant/company context
+        RegisterPlatformDbContextWithConnectionStringForSystem(services, connectionString);
+        RegisterDbContextWithConnectionStringForSystem<ContactsDbContext>(services, connectionString, "contacts");
+        RegisterDbContextWithConnectionStringForSystem<ProductsDbContext>(services, connectionString, "products");
+        RegisterDbContextWithConnectionStringForSystem<AccountingDbContext>(services, connectionString, "accounting");
+        RegisterDbContextWithConnectionStringForSystem<CrmDbContext>(services, connectionString, "crm");
+        RegisterDbContextWithConnectionStringForSystem<SalesDbContext>(services, connectionString, "sales");
+        RegisterDbContextWithConnectionStringForSystem<PurchasingDbContext>(services, connectionString, "purchasing");
+        RegisterDbContextWithConnectionStringForSystem<InventoryDbContext>(services, connectionString, "inventory");
+        RegisterDbContextWithConnectionStringForSystem<HcmDbContext>(services, connectionString, "hcm");
+        RegisterDbContextWithConnectionStringForSystem<ManufacturingDbContext>(services, connectionString, "manufacturing");
+        RegisterDbContextWithConnectionStringForSystem<ProjectsDbContext>(services, connectionString, "projects");
+    }
+
+    private static void RegisterPlatformDbContextWithConnectionStringForSystem(ServiceCollection services, string connectionString)
+    {
+        services.AddScoped<DbContextOptions<PlatformDbContext>>(sp =>
+        {
+            var builder = new DbContextOptionsBuilder<PlatformDbContext>()
+                .UseNpgsql(connectionString, npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "platform"))
+                .EnableSensitiveDataLogging(false);
+            return builder.Options;
+        });
+
+        services.AddScoped<PlatformDbContext>(sp =>
+        {
+            var options = sp.GetRequiredService<DbContextOptions<PlatformDbContext>>();
+            return (PlatformDbContext)Activator.CreateInstance(typeof(PlatformDbContext), options, (ITenantContext?)null)!;
+        });
+
+        // Register as singleton so hosted services can resolve from root provider
+        services.AddSingleton<IDbContextFactory<PlatformDbContext>>(sp =>
+        {
+            var options = sp.GetRequiredService<DbContextOptions<PlatformDbContext>>();
+            return new ConnectionStringDbContextFactoryAdapterForSystem<PlatformDbContext>(sp);
+        });
+    }
+
+    private static void RegisterDbContextWithConnectionStringForSystem<TContext>(
+        ServiceCollection services,
+        string connectionString,
+        string schema) where TContext : DbContext
+    {
+        services.AddScoped<DbContextOptions<TContext>>(sp =>
+        {
+            var options = new DbContextOptionsBuilder<TContext>()
+                .UseNpgsql(connectionString, npgsql => npgsql.MigrationsHistoryTable("__EFMigrationsHistory", schema))
+                .EnableSensitiveDataLogging(false)
+                .Options;
+            return options;
+        });
+
+        services.AddScoped<TContext>(sp =>
+        {
+            var options = sp.GetRequiredService<DbContextOptions<TContext>>();
+            return (TContext)Activator.CreateInstance(typeof(TContext), options)!;
+        });
+
+        // Register as singleton so hosted services can resolve from root provider
+        services.AddSingleton<IDbContextFactory<TContext>>(sp =>
+        {
+            var options = sp.GetRequiredService<DbContextOptions<TContext>>();
+            return new ConnectionStringDbContextFactoryAdapterForSystem<TContext>(sp);
+        });
+    }
+
+    /// <summary>
+    /// Adapter for system scope - creates DbContext without tenant/company context.
+    /// </summary>
+    private sealed class ConnectionStringDbContextFactoryAdapterForSystem<TContext>(IServiceProvider serviceProvider) : IDbContextFactory<TContext>
+        where TContext : DbContext
+    {
+        public TContext CreateDbContext()
+        {
+            var options = serviceProvider.GetRequiredService<DbContextOptions<TContext>>();
+            if (typeof(TContext) == typeof(PlatformDbContext))
+            {
+                return (TContext)Activator.CreateInstance(typeof(TContext), options, (ITenantContext?)null)!;
+            }
+            return (TContext)Activator.CreateInstance(typeof(TContext), options)!;
+        }
+
+        public async ValueTask<TContext> CreateDbContextAsync(CancellationToken cancellationToken = default)
+        {
+            await Task.CompletedTask;
+            return CreateDbContext();
+        }
     }
 
     /// <summary>
@@ -896,6 +1445,16 @@ public sealed class TestScope : IDisposable, IAsyncDisposable
 
     public TenantId TenantId { get; }
     public CompanyId CompanyId { get; }
+
+    /// <summary>
+    /// Gets the root service provider (for creating BusinessTransactionCoordinator, etc.).
+    /// </summary>
+    public IServiceProvider RootProvider => _provider;
+
+    /// <summary>
+    /// Gets the scoped service provider for resolving scoped services.
+    /// </summary>
+    public IServiceProvider ScopedProvider => _scope.ServiceProvider;
 
     public T GetRequiredService<T>() where T : notnull => _scope.ServiceProvider.GetRequiredService<T>();
 
